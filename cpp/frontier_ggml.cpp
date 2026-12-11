@@ -248,6 +248,25 @@ ggml_tensor * linear_bias(
 
 } // namespace
 
+int parse_enc_layer_idx(const char * name) {
+    if (!name || std::strncmp(name, "enc.", 4) != 0) {
+        return -1;
+    }
+    const char * p = name + 4;
+    if (*p < '0' || *p > '9') {
+        return -1;
+    }
+    int idx = 0;
+    while (*p >= '0' && *p <= '9') {
+        idx = idx * 10 + (*p - '0');
+        if (idx >= kEncLayers) {
+            return -1;
+        }
+        ++p;
+    }
+    return (*p == '.') ? idx : -1;
+}
+
 struct frontier_ctx {
     FrontierHParams hp;
     FrontierWeights w;
@@ -255,12 +274,15 @@ struct frontier_ctx {
 
     ggml_context * weights_ctx = nullptr;
     ggml_backend_buffer_t weights_buf = nullptr;
+    ggml_context * cpu_weights_ctx = nullptr;
+    ggml_backend_buffer_t cpu_weights_buf = nullptr;
 
     ggml_backend_t cpu_backend = nullptr;
     ggml_backend_t gpu_backend = nullptr;
     ggml_backend_t compute_backend = nullptr;
     ggml_backend_sched_t sched = nullptr;
     bool is_gpu = false;
+    int gpu_enc_layers = 0;
 
     ggml_context * kv_ctx = nullptr;
     ggml_backend_buffer_t kv_buf = nullptr;
@@ -281,6 +303,12 @@ struct frontier_ctx {
         }
         if (kv_ctx) {
             ggml_free(kv_ctx);
+        }
+        if (cpu_weights_buf) {
+            ggml_backend_buffer_free(cpu_weights_buf);
+        }
+        if (cpu_weights_ctx) {
+            ggml_free(cpu_weights_ctx);
         }
         if (weights_buf) {
             ggml_backend_buffer_free(weights_buf);
@@ -341,9 +369,16 @@ bool ensure_kv_cache(frontier_ctx * ctx, int needed_ctx, std::string & err) {
     return true;
 }
 
-bool bind_all_weights(frontier_ctx * ctx, ggml_context * weights_ctx, std::string & err) {
+bool bind_all_weights(
+    frontier_ctx * ctx,
+    ggml_context * gpu_ctx,
+    ggml_context * cpu_ctx,
+    std::string & err) {
     auto req = [&](const char * name) -> ggml_tensor * {
-        ggml_tensor * t = ggml_get_tensor(weights_ctx, name);
+        ggml_tensor * t = gpu_ctx ? ggml_get_tensor(gpu_ctx, name) : nullptr;
+        if (!t && cpu_ctx) {
+            t = ggml_get_tensor(cpu_ctx, name);
+        }
         if (!t) {
             err = std::string("Missing required GGUF tensor: ") + name;
         }
@@ -842,19 +877,26 @@ extern "C" frontier_ctx * frontier_load(
     }
 
     const char * force_cpu = std::getenv("FRONTIER_FORCE_CPU");
+    ggml_backend_dev_t chosen_gpu_dev = nullptr;
     if (use_gpu && !(force_cpu && std::strcmp(force_cpu, "1") == 0)) {
         auto gpu_devs = collect_gpu_devices();
         if (!gpu_devs.empty()) {
             const int idx = (gpu_device >= 0 && gpu_device < static_cast<int>(gpu_devs.size()))
                                 ? gpu_device
                                 : 0;
-            fctx->gpu_backend = ggml_backend_dev_init(gpu_devs[idx], nullptr);
+            chosen_gpu_dev = gpu_devs[idx];
+            fctx->gpu_backend = ggml_backend_dev_init(chosen_gpu_dev, nullptr);
             if (fctx->gpu_backend) {
                 fctx->is_gpu = true;
+            } else {
+                chosen_gpu_dev = nullptr;
             }
         }
     }
     fctx->compute_backend = fctx->gpu_backend ? fctx->gpu_backend : fctx->cpu_backend;
+
+    const char * kv_f32_env = std::getenv("FRONTIER_KV_F32");
+    fctx->kv_type = (kv_f32_env && std::strcmp(kv_f32_env, "1") == 0) ? GGML_TYPE_F32 : GGML_TYPE_F16;
 
     std::vector<ggml_backend_t> backends;
     if (fctx->gpu_backend) {
@@ -869,20 +911,8 @@ extern "C" frontier_ctx * frontier_load(
     }
 
     const int64_t n_tensors = gguf_get_n_tensors(gctx);
-    struct ggml_init_params wparams = {
-        /*.mem_size   =*/ ggml_tensor_overhead() * static_cast<size_t>(n_tensors + 64),
-        /*.mem_buffer =*/ nullptr,
-        /*.no_alloc   =*/ true,
-    };
-    fctx->weights_ctx = ggml_init(wparams);
-    if (!fctx->weights_ctx) {
-        cleanup_gguf();
-        set_err(err_buf, err_cap, "Failed to allocate weight metadata context");
-        return nullptr;
-    }
-
-    std::vector<std::pair<ggml_tensor *, int64_t>> to_load;
-    to_load.reserve(static_cast<size_t>(n_tensors));
+    size_t base_gpu_bytes = 0;
+    std::array<size_t, kEncLayers> enc_layer_bytes{};
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * name = gguf_get_tensor_name(gctx, i);
         ggml_tensor * src = ggml_get_tensor(meta_ctx, name);
@@ -891,25 +921,215 @@ extern "C" frontier_ctx * frontier_load(
             set_err(err_buf, err_cap, std::string("Failed to lookup tensor in meta_ctx: ") + name);
             return nullptr;
         }
-        ggml_tensor * dst = ggml_dup_tensor(fctx->weights_ctx, src);
-        ggml_set_name(dst, name);
-        to_load.emplace_back(dst, i);
+        const int layer = parse_enc_layer_idx(name);
+        const size_t nb = ggml_nbytes(src);
+        if (layer < 0) {
+            base_gpu_bytes += nb;
+        } else {
+            enc_layer_bytes[static_cast<size_t>(layer)] += nb;
+        }
     }
 
-    std::string bind_err;
-    if (!bind_all_weights(fctx.get(), fctx->weights_ctx, bind_err)) {
-        cleanup_gguf();
-        set_err(err_buf, err_cap, bind_err);
-        return nullptr;
-    }
+    auto reset_weight_allocs = [&]() {
+        if (fctx->kv_buf) {
+            ggml_backend_buffer_free(fctx->kv_buf);
+            fctx->kv_buf = nullptr;
+            fctx->kv_k = nullptr;
+            fctx->kv_v = nullptr;
+        }
+        if (fctx->kv_ctx) {
+            ggml_free(fctx->kv_ctx);
+            fctx->kv_ctx = nullptr;
+        }
+        fctx->max_kv_ctx = 0;
+        if (fctx->cpu_weights_buf) {
+            ggml_backend_buffer_free(fctx->cpu_weights_buf);
+            fctx->cpu_weights_buf = nullptr;
+        }
+        if (fctx->cpu_weights_ctx) {
+            ggml_free(fctx->cpu_weights_ctx);
+            fctx->cpu_weights_ctx = nullptr;
+        }
+        if (fctx->weights_buf) {
+            ggml_backend_buffer_free(fctx->weights_buf);
+            fctx->weights_buf = nullptr;
+        }
+        if (fctx->weights_ctx) {
+            ggml_free(fctx->weights_ctx);
+            fctx->weights_ctx = nullptr;
+        }
+    };
 
-    fctx->weights_buf = ggml_backend_alloc_ctx_tensors(fctx->weights_ctx, fctx->compute_backend);
-    if (!fctx->weights_buf) {
-        cleanup_gguf();
-        set_err(err_buf, err_cap, "Failed to allocate backend buffer for GGUF weights");
-        return nullptr;
+    auto try_alloc_weights = [&](
+        int gpu_layers,
+        bool on_gpu,
+        std::vector<std::pair<ggml_tensor *, int64_t>> & to_load_out,
+        std::string & fail_err) -> bool {
+        reset_weight_allocs();
+        to_load_out.clear();
+        to_load_out.reserve(static_cast<size_t>(n_tensors));
+
+        size_t gpu_count = 0;
+        size_t cpu_count = 0;
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * name = gguf_get_tensor_name(gctx, i);
+            const int layer = parse_enc_layer_idx(name);
+            if (!on_gpu || (layer >= 0 && layer >= gpu_layers)) {
+                ++cpu_count;
+            } else {
+                ++gpu_count;
+            }
+        }
+
+        const size_t primary_count = on_gpu ? gpu_count : static_cast<size_t>(n_tensors);
+        struct ggml_init_params wparams = {
+            /*.mem_size   =*/ ggml_tensor_overhead() * (primary_count + 64),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        fctx->weights_ctx = ggml_init(wparams);
+        if (!fctx->weights_ctx) {
+            fail_err = "Failed to allocate weight metadata context";
+            return false;
+        }
+
+        if (on_gpu && cpu_count > 0) {
+            struct ggml_init_params cparams = {
+                /*.mem_size   =*/ ggml_tensor_overhead() * (cpu_count + 64),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            fctx->cpu_weights_ctx = ggml_init(cparams);
+            if (!fctx->cpu_weights_ctx) {
+                fail_err = "Failed to allocate CPU overflow weight metadata context";
+                reset_weight_allocs();
+                return false;
+            }
+        }
+
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * name = gguf_get_tensor_name(gctx, i);
+            ggml_tensor * src = ggml_get_tensor(meta_ctx, name);
+            const int layer = parse_enc_layer_idx(name);
+            const bool place_on_cpu = on_gpu && layer >= 0 && layer >= gpu_layers;
+            ggml_context * target_ctx = place_on_cpu ? fctx->cpu_weights_ctx : fctx->weights_ctx;
+            ggml_tensor * dst = ggml_dup_tensor(target_ctx, src);
+            ggml_set_name(dst, name);
+            to_load_out.emplace_back(dst, i);
+        }
+
+        std::string bind_err;
+        if (!bind_all_weights(fctx.get(), fctx->weights_ctx, fctx->cpu_weights_ctx, bind_err)) {
+            fail_err = bind_err;
+            reset_weight_allocs();
+            return false;
+        }
+
+        ggml_backend_t primary_backend = on_gpu ? fctx->gpu_backend : fctx->cpu_backend;
+        fctx->weights_buf = ggml_backend_alloc_ctx_tensors(fctx->weights_ctx, primary_backend);
+        if (!fctx->weights_buf) {
+            fail_err = "Failed to allocate backend buffer for GGUF weights";
+            reset_weight_allocs();
+            return false;
+        }
+        ggml_backend_buffer_set_usage(fctx->weights_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        if (!ensure_kv_cache(fctx.get(), 2048, fail_err)) {
+            reset_weight_allocs();
+            return false;
+        }
+
+        if (fctx->cpu_weights_ctx) {
+            fctx->cpu_weights_buf = ggml_backend_alloc_ctx_tensors(fctx->cpu_weights_ctx, fctx->cpu_backend);
+            if (!fctx->cpu_weights_buf) {
+                fail_err = "Failed to allocate CPU overflow buffer for GGUF weights";
+                reset_weight_allocs();
+                return false;
+            }
+            ggml_backend_buffer_set_usage(fctx->cpu_weights_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        }
+
+        return true;
+    };
+
+    std::vector<std::pair<ggml_tensor *, int64_t>> to_load;
+    std::string alloc_err;
+    if (fctx->gpu_backend && chosen_gpu_dev) {
+        size_t free_vram = 0;
+        size_t total_vram = 0;
+        ggml_backend_dev_memory(chosen_gpu_dev, &free_vram, &total_vram);
+
+        int try_layers = kEncLayers;
+        if (const char * gl_env = std::getenv("FRONTIER_GPU_LAYERS"); gl_env && gl_env[0]) {
+            char * endp = nullptr;
+            const long v = std::strtol(gl_env, &endp, 10);
+            if (endp != gl_env && *endp == '\0' && v >= 0 && v <= kEncLayers) {
+                try_layers = static_cast<int>(v);
+            }
+        } else if (free_vram > 0) {
+            constexpr size_t kHeadroom = 1152ULL * 1024ULL * 1024ULL;
+            if (free_vram <= kHeadroom + base_gpu_bytes) {
+                try_layers = -1;
+            } else {
+                const size_t budget = free_vram - kHeadroom;
+                size_t used = base_gpu_bytes;
+                try_layers = 0;
+                for (int i = 0; i < kEncLayers; ++i) {
+                    if (used + enc_layer_bytes[static_cast<size_t>(i)] > budget) {
+                        break;
+                    }
+                    used += enc_layer_bytes[static_cast<size_t>(i)];
+                    try_layers = i + 1;
+                }
+            }
+        }
+
+        bool allocated_gpu = false;
+        while (try_layers >= 0) {
+            if (try_alloc_weights(try_layers, true, to_load, alloc_err)) {
+                fctx->gpu_enc_layers = try_layers;
+                allocated_gpu = true;
+                if (try_layers < kEncLayers) {
+                    std::fprintf(
+                        stderr,
+                        "frontier: GPU hybrid offload (%d/%d encoder layers + decoder on GPU)\n",
+                        try_layers,
+                        kEncLayers);
+                }
+                break;
+            }
+            if (try_layers > 16) {
+                try_layers -= 16;
+            } else if (try_layers > 0) {
+                try_layers = 0;
+            } else {
+                break;
+            }
+        }
+
+        if (!allocated_gpu) {
+            ggml_backend_sched_free(fctx->sched);
+            fctx->sched = nullptr;
+            ggml_backend_free(fctx->gpu_backend);
+            fctx->gpu_backend = nullptr;
+            fctx->is_gpu = false;
+            fctx->gpu_enc_layers = 0;
+            fctx->compute_backend = fctx->cpu_backend;
+            ggml_backend_t cpu_only[1] = {fctx->cpu_backend};
+            fctx->sched = ggml_backend_sched_new(cpu_only, nullptr, 1, 16384, false, true);
+            if (!fctx->sched || !try_alloc_weights(0, false, to_load, alloc_err)) {
+                cleanup_gguf();
+                set_err(err_buf, err_cap, alloc_err.empty() ? "Failed to allocate CPU weights after GPU fallback" : alloc_err);
+                return nullptr;
+            }
+        }
+    } else {
+        if (!try_alloc_weights(0, false, to_load, alloc_err)) {
+            cleanup_gguf();
+            set_err(err_buf, err_cap, alloc_err);
+            return nullptr;
+        }
     }
-    ggml_backend_buffer_set_usage(fctx->weights_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     const uint64_t data_off = static_cast<uint64_t>(gguf_get_data_offset(gctx));
     bool loaded_via_mmap = false;
@@ -973,15 +1193,6 @@ extern "C" frontier_ctx * frontier_load(
         std::fclose(fp);
     }
     cleanup_gguf();
-
-    const char * kv_f32_env = std::getenv("FRONTIER_KV_F32");
-    fctx->kv_type = (kv_f32_env && std::strcmp(kv_f32_env, "1") == 0) ? GGML_TYPE_F32 : GGML_TYPE_F16;
-
-    std::string kv_err;
-    if (!ensure_kv_cache(fctx.get(), 2048, kv_err)) {
-        set_err(err_buf, err_cap, kv_err);
-        return nullptr;
-    }
 
     return fctx.release();
 }

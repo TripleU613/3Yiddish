@@ -1,6 +1,6 @@
 //! Self-update from GitHub releases. Each release carries one raw binary per platform
 //! (`3yiddish-<target>[.exe]`), a graphics-card (Vulkan) build beside it for Windows and
-//! Linux x86_64 (`3yiddish-<target>-vulkan[.exe]`), and a `SHA256SUMS` file.
+//! Linux (x86_64 and aarch64) (`3yiddish-<target>-vulkan[.exe]`), and a `SHA256SUMS` file.
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
@@ -30,12 +30,12 @@ pub fn variant() -> &'static str {
 }
 
 /// The release file name for a platform. A Vulkan build keeps updating to Vulkan builds,
-/// which exist only for Windows and Linux x86_64; anything else gets the regular file.
+/// which exist for Windows and Linux (x86_64 and aarch64); anything else gets the regular file.
 pub fn asset_name(target: &str, vulkan: bool) -> String {
     let gpu = vulkan
         && matches!(
             target,
-            "x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc"
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "x86_64-pc-windows-msvc"
         );
     let variant = if gpu { "-vulkan" } else { "" };
     let exe = if target.contains("windows") {
@@ -147,9 +147,18 @@ mod tests {
     fn asset_names_follow_the_build_variant() {
         use super::asset_name;
         let linux = "x86_64-unknown-linux-gnu";
+        let linux_arm = "aarch64-unknown-linux-gnu";
         let windows = "x86_64-pc-windows-msvc";
         assert_eq!(asset_name(linux, false), format!("3yiddish-{linux}"));
         assert_eq!(asset_name(linux, true), format!("3yiddish-{linux}-vulkan"));
+        assert_eq!(
+            asset_name(linux_arm, false),
+            format!("3yiddish-{linux_arm}")
+        );
+        assert_eq!(
+            asset_name(linux_arm, true),
+            format!("3yiddish-{linux_arm}-vulkan")
+        );
         assert_eq!(
             asset_name(windows, false),
             format!("3yiddish-{windows}.exe")
@@ -158,9 +167,8 @@ mod tests {
             asset_name(windows, true),
             format!("3yiddish-{windows}-vulkan.exe")
         );
-        // No Vulkan release exists for these, so they always name the regular file.
+        // No separate Vulkan release exists for macOS (Metal is built in) or Android.
         for target in [
-            "aarch64-unknown-linux-gnu",
             "aarch64-apple-darwin",
             "x86_64-apple-darwin",
             "aarch64-linux-android",

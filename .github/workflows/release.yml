@@ -23,6 +23,7 @@ jobs:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, vulkan: true, suffix: -vulkan }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, vulkan: true, suffix: -vulkan }
           - { os: macos-15, target: aarch64-apple-darwin }
           - { os: macos-15-intel, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe }
@@ -37,12 +38,44 @@ jobs:
       # Ubuntu 22.04 has no glslc package, so the Vulkan build files come from LunarG's own
       # package repository for 22.04, pinned to one SDK version. Only the three needed packages
       # are installed, not the whole SDK.
-      - if: matrix.vulkan && runner.os == 'Linux'
-        name: Vulkan SDK (Linux)
+      - if: matrix.vulkan && runner.os == 'Linux' && matrix.target == 'x86_64-unknown-linux-gnu'
+        name: Vulkan SDK (Linux x86_64)
         run: |
           curl -fsSL https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
           echo "deb https://packages.lunarg.com/vulkan/${VULKAN_SDK_VERSION%.*} jammy main" | sudo tee /etc/apt/sources.list.d/lunarg-vulkan.list
           sudo apt-get update -qq && sudo apt-get install -y -qq vulkan-headers libvulkan-dev shaderc
+          glslc --version
+      - if: matrix.vulkan && runner.os == 'Linux' && matrix.target == 'aarch64-unknown-linux-gnu'
+        id: vulkan-arm64
+        uses: actions/cache@v4
+        with:
+          path: /opt/vulkan-arm64
+          key: vulkan-arm64-${{ env.VULKAN_SDK_VERSION }}-v1
+      - if: matrix.vulkan && runner.os == 'Linux' && matrix.target == 'aarch64-unknown-linux-gnu'
+        name: Vulkan SDK (Linux arm64)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libvulkan-dev ninja-build python3
+          if [ "${{ steps.vulkan-arm64.outputs.cache-hit }}" != "true" ]; then
+            work=$(mktemp -d)
+            sdk_v="${{ env.VULKAN_SDK_VERSION }}"
+            hpp_tag="v${sdk_v%.0}"
+            git clone --depth 1 --branch "vulkan-sdk-${sdk_v}" https://github.com/KhronosGroup/Vulkan-Headers.git "$work/Vulkan-Headers"
+            git clone --depth 1 --branch "$hpp_tag" https://github.com/KhronosGroup/Vulkan-Hpp.git "$work/Vulkan-Hpp"
+            git clone --depth 1 --branch v2026.1 https://github.com/google/shaderc.git "$work/shaderc"
+            (cd "$work/shaderc" && python3 ./utils/git-sync-deps)
+            cmake -S "$work/shaderc" -B "$work/shaderc-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON >/dev/null
+            cmake --build "$work/shaderc-build" --target glslc_exe -j"$(nproc)"
+            sudo mkdir -p /opt/vulkan-arm64/include /opt/vulkan-arm64/bin
+            sudo cp -a "$work/Vulkan-Headers/include/." /opt/vulkan-arm64/include/
+            sudo cp -a "$work/Vulkan-Hpp/vulkan/." /opt/vulkan-arm64/include/vulkan/
+            glslc_bin=$(find "$work/shaderc-build" -name glslc -type f -executable | head -n 1)
+            [ -n "$glslc_bin" ] && sudo cp "$glslc_bin" /opt/vulkan-arm64/bin/glslc
+            sudo chown -R "$(id -u):$(id -g)" /opt/vulkan-arm64
+            rm -rf "$work"
+          fi
+          sudo cp -a /opt/vulkan-arm64/include/. /usr/local/include/
+          sudo cp /opt/vulkan-arm64/bin/glslc /usr/local/bin/glslc
           glslc --version
       # Windows: LunarG's installer, checked against a pinned SHA-256 and cached once installed.
       - if: matrix.vulkan && runner.os == 'Windows'
