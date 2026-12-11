@@ -32,7 +32,7 @@ has_vulkan() {
   for l in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
     if "$l" -p 2>/dev/null | grep -q 'libvulkan\.so\.1'; then return 0; fi
   done
-  for d in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib /lib/x86_64-linux-gnu /lib64 /usr/local/lib; do
+  for d in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/lib /lib/x86_64-linux-gnu /lib/aarch64-linux-gnu /lib64 /usr/local/lib; do
     if [ -e "$d/libvulkan.so.1" ]; then return 0; fi
   done
   return 1
@@ -55,7 +55,7 @@ get() {
 }
 
 gpu=no
-if [ "$t" = x86_64-unknown-linux-gnu ]; then
+if [ "$t" = x86_64-unknown-linux-gnu ] || [ "$t" = aarch64-unknown-linux-gnu ]; then
   case "${THREE_YIDDISH_VARIANT:-auto}" in
     gpu | vulkan) gpu=yes ;;
     cpu) ;;
