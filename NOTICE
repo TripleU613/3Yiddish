@@ -4,14 +4,26 @@ Copyright (c) 2026 TripleU613. Licensed under CC BY-NC-SA 4.0 (see LICENSE).
 The Transcribe models are fine-tunes of third-party models whose licenses
 require these notices to accompany them:
 
-- The Whisper-based model: OpenAI Whisper large-v3-turbo, MIT License,
-  Copyright (c) 2022 OpenAI. See licenses/whisper-MIT.txt.
-- The Omnilingual-based model: Meta Omnilingual ASR (CTC 1B v2), Apache
-  License 2.0, Copyright 2025 (c) Meta Platforms, Inc. and affiliates.
+- Frontier 7B: Meta Omnilingual ASR LLM 7B v2 (`facebook/omniASR-LLM-7B-v2`),
+  Apache License 2.0, Copyright 2025 (c) Meta Platforms, Inc. and affiliates.
   See licenses/omnilingual-asr-Apache-2.0.txt.
-- The earlier model (versions up to 2026.11.11): OpenAI Whisper
+- Earlier Whisper-based model (versions up to 0.6.0): OpenAI Whisper
+  large-v3-turbo, MIT License, Copyright (c) 2022 OpenAI. See
+  licenses/whisper-MIT.txt.
+- Earlier Omnilingual-based model (versions up to 0.6.0): Meta Omnilingual ASR
+  (CTC 1B v2), Apache License 2.0, Copyright 2025 (c) Meta Platforms, Inc. and
+  affiliates. See licenses/omnilingual-asr-Apache-2.0.txt.
+- The earliest Whisper model (versions up to 2026.11.11): OpenAI Whisper
   large-v3-turbo as above, and ivrit-ai/yi-whisper-large-v3-turbo, Apache
   License 2.0, by ivrit.ai. See licenses/ivrit-ai-Apache-2.0.txt.
+
+Runtime libraries used in-process:
+
+- ggml (native C++/Vulkan/Metal Frontier 7B inference engine and whisper.cpp):
+  MIT License, Copyright (c) 2023-2026 The ggml authors. See
+  licenses/llama.cpp-MIT.txt.
+- opus-decoder (pure-Rust RFC-8251 Opus audio decoding): dual-licensed under
+  MIT OR Apache-2.0.
 
 Chat (downloaded only when asked for) uses:
 
