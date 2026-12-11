@@ -683,7 +683,7 @@ pub(super) fn answer(state: &mut Screen, answer: Answer, jobs: &mpsc::UnboundedS
             if let Ok(items) = serde_json::from_value::<Vec<Take>>(value["items"].clone()) {
                 play.items = items;
             }
-            play.goal = value["goal"].as_u64().unwrap_or(0) as usize;
+            play.goal = usize::try_from(value["goal"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
             play.can_send = value["can_send"] == true;
             if !play.send
                 && play.name.is_empty()
@@ -901,10 +901,16 @@ pub(super) fn record_key(
         }
         let seconds = at.elapsed().as_secs_f32().max(1.0);
         let levels = state.levels.clone();
-        let pcm: Vec<f32> = (0..(seconds * 16_000.0) as usize)
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped elapsed duration in seconds fits sample count usize"
+        )]
+        let samples = (seconds.min(600.0) * 16_000.0) as usize;
+        let pcm: Vec<f32> = (0..samples)
             .map(|i| {
                 let level = levels
-                    .get(i * levels.len() / (seconds * 16_000.0) as usize)
+                    .get(i * levels.len() / samples.max(1))
                     .copied()
                     .unwrap_or(0.0);
                 (i as f32 / 11.0).sin() * level * 0.5
@@ -1272,7 +1278,7 @@ struct Group {
     tag: Option<(String, Color, PlayClick)>,
 }
 fn width_of(text: &str) -> u16 {
-    Span::raw(text).width() as u16
+    sat_u16(Span::raw(text).width())
 }
 /// A text no wider than `width`: the end of it gives way, with "…".
 fn shorten(text: &str, width: u16) -> String {
@@ -1416,7 +1422,7 @@ pub(super) fn lay_out(play: &Play, width: u16) -> (Vec<Piece>, u16) {
     let (mut line, mut edge) = (0usize, width);
     for group in fitted {
         let content = group.bits.iter().map(|b| width_of(&b.text)).sum::<u16>()
-            + group.bits.len().saturating_sub(1) as u16;
+            + sat_u16(group.bits.len().saturating_sub(1));
         let tag = group.tag.as_ref().map_or(0, |(t, ..)| width_of(t));
         let w = content.max(tag).min(width);
         let gap = u16::from(edge < width);
@@ -1439,7 +1445,7 @@ pub(super) fn lay_out(play: &Play, width: u16) -> (Vec<Piece>, u16) {
     for (line, left, w, group) in placed {
         let row = row_of[line];
         let content = group.bits.iter().map(|b| width_of(&b.text)).sum::<u16>()
-            + group.bits.len().saturating_sub(1) as u16;
+            + sat_u16(group.bits.len().saturating_sub(1));
         // Right to left, centered in the group's room.
         let mut right = left + w - (w - content.min(w)) / 2;
         for bit in group.bits {
@@ -1556,7 +1562,7 @@ fn chip(
     action: Click,
     enabled: bool,
 ) -> u16 {
-    let w = label.width() as u16 + 2;
+    let w = sat_u16(label.width()).saturating_add(2);
     let rect = Rect::new(x, y, w, 1);
     if enabled {
         hits.push(Hit { area: rect, action });
@@ -1653,7 +1659,7 @@ fn chips(
 ) -> u16 {
     let slim = SLIM.get();
     let width =
-        |item: &(Line, Color, Click, bool)| item.0.width() as u16 + if slim { 2 } else { 4 };
+        |item: &(Line, Color, Click, bool)| sat_u16(item.0.width()) + if slim { 2 } else { 4 };
     let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
     let mut used = 0;
     for (i, item) in items.iter().enumerate() {
@@ -1671,8 +1677,8 @@ fn chips(
     if let Some(frame) = frame {
         for (r, row) in rows.iter().enumerate() {
             let total: u16 = row.iter().map(|i| width(&items[*i])).sum::<u16>()
-                + 2 * row.len().saturating_sub(1) as u16;
-            let y = area.y + r as u16 * pitch;
+                + 2 * sat_u16(row.len().saturating_sub(1));
+            let y = area.y + sat_u16(r) * pitch;
             if y + button_rows() > area.bottom() {
                 break;
             }
@@ -1708,7 +1714,7 @@ fn chips(
             }
         }
     }
-    rows.len() as u16 * pitch
+    sat_u16(rows.len()) * pitch
 }
 /// One button in `rect` (three rows), shaped like the typing bar: the label's row filled,
 /// half a row of the same colour above and below, and round ends. `fill` is the accent, the
@@ -1927,7 +1933,7 @@ fn draw_record(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<H
     };
     let mut parts = vec![(0, 1, 1, Part::Title), (4, 1, 1, Part::Progress)];
     if !idea.is_empty() {
-        let rows = idea.len() as u16 + 2 * pad;
+        let rows = sat_u16(idea.len()) + 2 * pad;
         parts.push((6, 1, 1, Part::Gap));
         parts.push((0, rows, rows, Part::Idea));
     }
@@ -1968,7 +1974,7 @@ fn draw_record(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<H
             };
             let done = play.done();
             let w = col.width.min(40);
-            let full = ((done.min(goal) * w as usize) / goal.max(1)) as u16;
+            let full = sat_u16((done.min(goal) * w as usize) / goal.max(1));
             let color = if done >= goal {
                 Color::Green
             } else {
@@ -2089,7 +2095,7 @@ fn review_rows(state: &Screen, region: Rect) -> u16 {
     let rows = |labels: &[usize]| {
         let (mut rows, mut used) = (1u16, 0u16);
         for (i, label) in labels.iter().enumerate() {
-            let w = *label as u16 + 4;
+            let w = sat_u16(*label) + 4;
             if i > 0 && used + 2 + w > width {
                 rows += 1;
                 used = w;
@@ -2185,7 +2191,7 @@ fn draw_review(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<H
         lines
     });
     let (pieces, word_rows) = if play.typed.is_some() {
-        (Vec::new(), typed_lines.len() as u16)
+        (Vec::new(), sat_u16(typed_lines.len()))
     } else {
         lay_out(play, text_w)
     };
@@ -2207,7 +2213,7 @@ fn draw_review(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<H
     };
     // The card: its head and the line under it, the draft, the help (when there is room and
     // no panel is open).
-    let card_most = 2 + word_rows + if sheet { 0 } else { help_lines.len() as u16 };
+    let card_most = 2 + word_rows + if sheet { 0 } else { sat_u16(help_lines.len()) };
     // The draft is what Review is for: two of its rows come before the rest (more scroll).
     let card_least = 2 + word_rows.min(2);
     let save_label = if !play.changed() {
@@ -2359,7 +2365,7 @@ fn draw_review(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<H
             let w = if round_theme().is_some() {
                 VOICE_WIDTH
             } else {
-                PEAKS as u16 + 8 + 4
+                sat_u16(PEAKS) + 8 + 4
             }
             .min(col.width.saturating_sub(redo + 2));
             let x = col.x + col.width.saturating_sub(w + 2 + redo) / 2;
@@ -2384,11 +2390,12 @@ fn draw_review(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<H
                     area: Rect::new(inner.x, inner.y, 3, 1),
                     action: Click::VoiceToggle(index),
                 });
-                for i in 0..PEAKS as u16 {
+                let peak_cols = sat_u16(PEAKS);
+                for i in 0..peak_cols {
                     if inner.x + 3 + i < inner.right() {
                         mine.push(Hit {
                             area: Rect::new(inner.x + 3 + i, inner.y, 1, 1),
-                            action: Click::VoiceSeek(index, i * 1000 / PEAKS as u16),
+                            action: Click::VoiceSeek(index, i * 1000 / peak_cols),
                         });
                     }
                 }
@@ -2458,12 +2465,13 @@ fn draw_review(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<H
             let help_rows = if sheet {
                 0
             } else {
-                room.saturating_sub(word_rows).min(help_lines.len() as u16)
+                room.saturating_sub(word_rows)
+                    .min(sat_u16(help_lines.len()))
             };
             let shown_rows = room - help_rows;
             let body = Rect::new(inner.x, inner.y + headed, inner.width, shown_rows);
             if play.typed.is_some() {
-                let first = (typed_lines.len() as u16).saturating_sub(shown_rows);
+                let first = sat_u16(typed_lines.len()).saturating_sub(shown_rows);
                 frame.render_widget(
                     Paragraph::new(
                         typed_lines[first as usize..]
@@ -2500,7 +2508,7 @@ fn draw_review(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<H
                 };
                 // The rows shown: from the scroll, moved so the selection is in sight.
                 let most = word_rows.saturating_sub(shown_rows);
-                let mut first = (play.words_scroll as u16).min(most);
+                let mut first = sat_u16(play.words_scroll).min(most);
                 if let Some((start, end)) = play.sel {
                     let rows: Vec<u16> = pieces
                         .iter()
@@ -2684,7 +2692,7 @@ fn draw_list(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<Hit
     let play = &state.play;
     let col = column(region, 76);
     let pad = pad();
-    let count = play.items.len().max(1) as u16;
+    let count = sat_u16(play.items.len().max(1));
     let parts = fit(
         region.height,
         vec![
@@ -3062,27 +3070,27 @@ fn question(
         more.push(Line::default());
     }
     let pad = pad();
-    let full = (head.len() + more.len() + must.len()) as u16;
+    let full = sat_u16(head.len() + more.len() + must.len());
     // The explanation gives way before the buttons go thin.
     SLIM.set(false);
-    SLIM.set(region.height < (head.len() + must.len()) as u16 + 2 * pad + 1 + 3);
+    SLIM.set(region.height < sat_u16(head.len() + must.len()) + 2 * pad + 1 + 3);
     let room = region.height.saturating_sub(2 * pad + 1 + button_rows());
     // The explanation gives way first, then the title; the terms never do.
     let mut lines = Vec::new();
     if full <= room {
         lines.extend(head);
         lines.extend(more);
-    } else if ((head.len() + must.len()) as u16) <= room {
+    } else if sat_u16(head.len() + must.len()) <= room {
         lines.extend(head);
     }
     lines.extend(must);
     // Where not all that is agreed to can be read, there is no way to agree.
-    let fits = lines.len() as u16 <= room;
+    let fits = sat_u16(lines.len()) <= room;
     let agrees = |b: &(Line, Color, Click, bool)| {
         matches!(b.2, Click::Play(PlayClick::Accept | PlayClick::Share(true)))
     };
     let buttons: Vec<_> = buttons.into_iter().filter(|b| fits || !agrees(b)).collect();
-    let words = (lines.len() as u16).min(room);
+    let words = sat_u16(lines.len()).min(room);
     let total = words + 2 * pad + 1 + button_rows();
     let y = region.y + region.height.saturating_sub(total) / 2 + pad;
     if words > 0 {
@@ -3152,7 +3160,7 @@ fn draw_send(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<Hit
     ];
     // The words give way before the name and the buttons do.
     let fixed = 2 * pad + 1 + 3 + 1 + button_rows();
-    let words = (lines.len() as u16).min(region.height.saturating_sub(fixed));
+    let words = sat_u16(lines.len()).min(region.height.saturating_sub(fixed));
     let total = words + fixed;
     let mut y = region.y + region.height.saturating_sub(total) / 2 + pad;
     if words > 0 {
@@ -3210,7 +3218,7 @@ fn draw_ask(frame: &mut Frame, state: &Screen, region: Rect, hits: &mut Vec<Hit>
     // The question on a card, with a row of air above and below it where the card has no half
     // rows of its own; the buttons under the card, on the background like the others (so Keep
     // it shows as a button, not as words on the card).
-    let words = lines.len() as u16;
+    let words = sat_u16(lines.len());
     let h = words + 2 * (1 - pad);
     let total = h + 2 * pad + 1 + button_rows();
     let y = region.y + region.height.saturating_sub(total) / 2 + pad;
@@ -3310,7 +3318,9 @@ mod tests {
             Voice {
                 path: PathBuf::new(),
                 seconds: 4.2,
-                peaks: (0..48).map(|i| (i * 37 % 256) as u8).collect(),
+                peaks: (0..48)
+                    .map(|i| u8::try_from(i * 37 % 256).unwrap_or(0))
+                    .collect(),
             },
         );
         state

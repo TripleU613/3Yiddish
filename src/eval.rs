@@ -152,7 +152,7 @@ pub async fn run(
         let passed: u32 = by_kind.values().map(|t| t.0).sum();
         let checked: u32 = by_kind.values().map(|t| t.1).sum();
         let scale = (f64::from(scale) * 100.0).round() / 100.0;
-        runs.push(json!({"lora_scale":scale,"passed":passed,"checked":checked,"review":cases.len() as u32 - checked,"by_kind":by_kind.iter().map(|(k,(p,t))|(k.to_string(),json!(format!("{p}/{t}")))).collect::<serde_json::Map<_,_>>(),"results":results}));
+        runs.push(json!({"lora_scale":scale,"passed":passed,"checked":checked,"review":cases.len().saturating_sub(checked as usize),"by_kind":by_kind.iter().map(|(k,(p,t))|(k.to_string(),json!(format!("{p}/{t}")))).collect::<serde_json::Map<_,_>>(),"results":results}));
     }
     Ok(json!({
         "suite_version": 1,

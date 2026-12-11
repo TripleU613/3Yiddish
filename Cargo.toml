@@ -1,7 +1,7 @@
 [package]
 name = "three-yiddish"
 default-run = "3yiddish"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 publish = false
 license = "CC-BY-NC-SA-4.0"
@@ -37,6 +37,7 @@ flate2 = "1"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 symphonia = { version = "0.6", features = ["all"] }
+opus-decoder = "0.1"
 self-replace = "1.5"
 ratatui-image = { version = "11.1.0", default-features = false }
 image = { version = "0.25", default-features = false }
@@ -44,6 +45,9 @@ image = { version = "0.25", default-features = false }
 [dev-dependencies]
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+
+[build-dependencies]
+cc = "1"
 
 [profile.release]
 strip = true
@@ -53,6 +57,10 @@ lto = "thin"
 [features]
 # GPU through Vulkan (NVIDIA, AMD, Intel) for Windows and Linux; macOS already uses Metal.
 vulkan = ["whisper-rs/vulkan"]
+# NVIDIA CUDA backend (when built with CUDA toolkit).
+cuda = ["whisper-rs/cuda"]
+# AMD ROCm / hipBLAS backend.
+hipblas = ["whisper-rs/hipblas"]
 # The second Transcribe engine (Meta Omnilingual through ONNX Runtime); desktop builds only.
 omni = ["dep:ort"]
 # Release builds for Linux: the Omnilingual engine on systems older than its runtime was
@@ -82,3 +90,11 @@ arboard = "3"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"

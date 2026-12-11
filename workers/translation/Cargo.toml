@@ -21,3 +21,11 @@ tokio = { version = "1", features = ["full"] }
 
 [profile.release]
 strip = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"

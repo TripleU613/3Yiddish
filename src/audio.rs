@@ -27,6 +27,8 @@ mod native {
 
     /// The microphone's loudness is known while recording (for the live wave).
     pub const LIVE_LEVEL: bool = true;
+    /// Live continuous PCM draining is supported directly from the microphone stream.
+    pub const LIVE_CAPTURE: bool = true;
     /// Playback can pause where it is and jump to another moment.
     pub const SEEKS: bool = true;
 
@@ -45,6 +47,8 @@ mod native {
     #[derive(Default)]
     struct Tape {
         data: Vec<f32>,
+        /// Peak amplitude of the most recent microphone callback, kept across live drains.
+        recent_peak: f32,
         /// A take is being recorded: keep everything.
         keeping: bool,
         /// When sound last arrived, and the longest wait between two arrivals lately.
@@ -62,7 +66,7 @@ mod native {
 
     /// Close the microphone; the next take opens it again. Only between takes.
     pub fn rest() {
-        let mut slot = MIC.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = MIC.lock().expect("microphone mutex poisoned");
         if let Some(mic) = slot.take()
             && let Ok(mut failure) = mic.failure.lock()
         {
@@ -72,7 +76,7 @@ mod native {
     }
 
     fn mic() -> Arc<Mic> {
-        let mut slot = MIC.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = MIC.lock().expect("microphone mutex poisoned");
         if let Some(mic) = slot.as_ref()
             && mic.failure.lock().is_ok_and(|f| f.is_none())
         {
@@ -114,7 +118,11 @@ mod native {
             let Ok(mut tape) = self.tape.lock() else {
                 return;
             };
+            let start = tape.data.len();
             tape.data.extend(data);
+            tape.recent_peak = tape.data[start..]
+                .iter()
+                .fold(0.0f32, |peak, v| peak.max(v.abs()));
             let now = Instant::now();
             if let Some(last) = tape.last {
                 // Forgets slowly, so one late arrival does not rule for long.
@@ -141,6 +149,8 @@ mod native {
         mic: Arc<Mic>,
         /// The microphone was not open yet when this take began (it pops as it switches on).
         cold: bool,
+        /// How many initial 16 kHz samples still need to be trimmed to hide a cold-mic pop.
+        cold_skip: usize,
         done: bool,
     }
 
@@ -174,6 +184,7 @@ mod native {
             Self {
                 mic,
                 cold,
+                cold_skip: if cold { 16_000 * 12 / 100 } else { 0 },
                 done: false,
             }
         }
@@ -186,10 +197,42 @@ mod native {
         /// How loud the microphone is right now, 0 to 1 (the peak of the last moment).
         pub fn level(&self) -> f32 {
             self.mic.tape.lock().map_or(0.0, |t| {
-                t.data[t.data.len().saturating_sub(2400)..]
+                let tail = t.data[t.data.len().saturating_sub(2400)..]
                     .iter()
-                    .fold(0.0f32, |peak, v| peak.max(v.abs()))
+                    .fold(0.0f32, |peak, v| peak.max(v.abs()));
+                tail.max(t.recent_peak)
             })
+        }
+
+        /// Drain newly arrived audio as 16 kHz mono samples while keeping the stream active
+        /// (used by Live mode so continuous capture never hits `MAX_SECONDS`).
+        pub fn drain_pcm(&mut self) -> Result<Vec<f32>> {
+            if let Some(why) = self.mic.failed() {
+                bail!(why);
+            }
+            let Some((rate, channels)) = self.mic.format.get().copied() else {
+                return Ok(Vec::new());
+            };
+            let ch = usize::from(channels.max(1));
+            let samples: Vec<f32> = {
+                let mut tape = self.mic.tape.lock().expect("audio tape mutex poisoned");
+                let usable = (tape.data.len() / ch) * ch;
+                if usable == 0 {
+                    return Ok(Vec::new());
+                }
+                tape.data.drain(..usable).collect()
+            };
+            let mono: Vec<f32> = samples
+                .chunks_exact(ch)
+                .map(|f| f.iter().sum::<f32>() / ch as f32)
+                .collect();
+            let mut pcm = crate::asr::resample(&mono, rate);
+            if self.cold_skip > 0 {
+                let drop_n = self.cold_skip.min(pcm.len());
+                pcm.drain(..drop_n);
+                self.cold_skip -= drop_n;
+            }
+            Ok(pcm)
         }
 
         /// True once the recording hit its time limit by itself.
@@ -222,7 +265,7 @@ mod native {
             }
             self.done = true;
             let samples = {
-                let mut tape = self.mic.tape.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tape = self.mic.tape.lock().expect("audio tape mutex poisoned");
                 tape.keeping = false;
                 std::mem::take(&mut tape.data)
             };
@@ -276,7 +319,11 @@ mod native {
     /// (old WebM/Opus phone recordings) falls back to ffplay when it is installed.
     pub enum Playback {
         /// The output, the player and the length in seconds.
-        Native(rodio::MixerDeviceSink, rodio::Player, f32),
+        Native(
+            #[allow(dead_code)] rodio::MixerDeviceSink,
+            rodio::Player,
+            f32,
+        ),
         External(std::process::Child),
     }
 
@@ -483,6 +530,8 @@ mod termux {
     const NEEDS_MICROPHONE: &str = "Allow the microphone, then tap again.";
     /// The phone's recorder says nothing about loudness until the take is finished.
     pub const LIVE_LEVEL: bool = false;
+    /// Live continuous PCM draining is not supported via `termux-microphone-record`.
+    pub const LIVE_CAPTURE: bool = false;
     /// The phone's player only plays a file from its start.
     pub const SEEKS: bool = false;
 
@@ -522,8 +571,12 @@ mod termux {
                     std::thread::sleep(Duration::from_millis(40));
                 }
                 _ => {
-                    // SAFETY: signals the group made above, by its own id.
-                    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                    if let Ok(pgid) = libc::pid_t::try_from(child.id())
+                        && pgid > 0
+                    {
+                        // SAFETY: `pgid > 0` signals only the child's own process group created above.
+                        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     bail!(NEEDS_APP);
@@ -593,8 +646,10 @@ mod termux {
                 .unwrap_or_default();
             let (told, file) = (failure.clone(), path.clone());
             let starting = std::thread::spawn(move || {
-                if let Err(error) = begin(&file) {
-                    *told.lock().unwrap() = Some(error.to_string());
+                if let Err(error) = begin(&file)
+                    && let Ok(mut slot) = told.lock()
+                {
+                    *slot = Some(error.to_string());
                 }
             });
             Self {
@@ -606,7 +661,10 @@ mod termux {
         }
 
         pub fn failed(&mut self) -> Option<String> {
-            self.failure.lock().unwrap().clone()
+            self.failure
+                .lock()
+                .expect("recorder failure mutex poisoned")
+                .clone()
         }
 
         /// Start and wait for the phone's answer.
@@ -624,6 +682,11 @@ mod termux {
         /// No live level from the phone's recorder.
         pub fn level(&self) -> f32 {
             0.0
+        }
+
+        #[allow(dead_code)]
+        pub fn drain_pcm(&mut self) -> Result<Vec<f32>> {
+            bail!("Live transcription requires a desktop microphone");
         }
 
         pub fn finished(&self) -> bool {
@@ -663,7 +726,8 @@ mod termux {
         fn drop(&mut self) {
             // Dropped without `stop` (the app is closing, or the start failed): end the take
             // in the background, never on the screen thread.
-            if self.path.as_os_str().is_empty() || self.failure.lock().unwrap().is_some() {
+            let failed = self.failure.lock().is_ok_and(|f| f.is_some());
+            if self.path.as_os_str().is_empty() || failed {
                 return;
             }
             let (starting, path) = (self.starting.take(), self.path.clone());
@@ -706,7 +770,7 @@ mod termux {
             None
         }
         pub fn set_paused(&self, paused: bool) {
-            let mut player = self.player.lock().unwrap();
+            let mut player = self.player.lock().expect("playback mutex poisoned");
             if paused {
                 if let Some(mut child) = player.take() {
                     let _ = child.kill();
@@ -719,13 +783,21 @@ mod termux {
         pub fn seek(&self, _seconds: f32) {}
         pub fn done(&mut self) -> bool {
             // Paused is not finished.
-            match self.player.lock().unwrap().as_mut() {
+            match self
+                .player
+                .lock()
+                .expect("playback mutex poisoned")
+                .as_mut()
+            {
                 Some(child) => child.try_wait().ok().flatten().is_some(),
                 None => false,
             }
         }
         pub fn stop(&mut self) {
-            if let Some(mut child) = self.player.lock().unwrap().take() {
+            let Ok(mut player) = self.player.lock() else {
+                return;
+            };
+            if let Some(mut child) = player.take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }

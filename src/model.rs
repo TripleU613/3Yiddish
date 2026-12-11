@@ -89,14 +89,23 @@ pub fn current(root: &Path) -> Option<(String, PathBuf, Option<PathBuf>)> {
 /// How the model in this file wants to be run: what the `model.json` beside it says. A model
 /// file on its own (no `model.json`) runs with the plain settings.
 pub fn settings(model: &Path) -> crate::asr::Settings {
+    let is_gguf = model
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
     let Some(dir) = model.parent() else {
-        return Default::default();
+        return crate::asr::Settings {
+            frontier: is_gguf,
+            ..Default::default()
+        };
     };
     let Some(manifest) = std::fs::read(dir.join("model.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok())
     else {
-        return Default::default();
+        return crate::asr::Settings {
+            frontier: is_gguf,
+            ..Default::default()
+        };
     };
     let file = |role: &str| {
         manifest
@@ -113,6 +122,7 @@ pub fn settings(model: &Path) -> crate::asr::Settings {
         loop_guard: manifest.loop_guard,
         omnilingual: manifest.engine.as_deref() == Some("omnilingual"),
         letters: file("letters"),
+        frontier: manifest.engine.as_deref() == Some("frontier") || is_gguf,
     }
 }
 
@@ -123,7 +133,7 @@ fn manifest_of(dir: &Path) -> Option<Manifest> {
 /// Can this build run the model? The Omnilingual engine is not in every build.
 fn runs_here(manifest: &Manifest) -> bool {
     match manifest.engine.as_deref() {
-        None => true,
+        None | Some("frontier") => true,
         Some("omnilingual") => cfg!(feature = "omni"),
         Some(_) => false,
     }
@@ -272,14 +282,35 @@ fn kinds(root: &Path) -> Vec<Option<String>> {
         .collect()
 }
 
-/// Is there a newer version of a kind of model already on disk? A model nobody downloaded
-/// is not an update: it is offered when someone asks for it.
-pub fn wanted(root: &Path) -> Result<bool> {
+/// Published models from `all` that should be downloaded for `root`:
+/// either matching an already-installed engine, or migrating to `all[0]` when none
+/// of the installed non-local engines remain published (e.g. Whisper/Omnilingual -> Frontier).
+fn update_candidates<'a>(root: &Path, all: &'a [Manifest]) -> Vec<&'a Manifest> {
     let have = kinds(root);
-    Ok(published()?
-        .1
-        .iter()
-        .any(|m| have.contains(&m.engine) && !complete(root, m)))
+    let main_ver = all.first().map(|m| m.version.as_str());
+    let any_installed_still_published = all.iter().any(|p| have.contains(&p.engine));
+    all.iter()
+        .filter(|m| {
+            let is_main = Some(m.version.as_str()) == main_ver;
+            if have.is_empty() || !any_installed_still_published {
+                is_main
+            } else {
+                have.contains(&m.engine)
+            }
+        })
+        .collect()
+}
+
+fn wanted_from(root: &Path, all: &[Manifest]) -> bool {
+    update_candidates(root, all)
+        .into_iter()
+        .any(|m| !complete(root, m))
+}
+
+/// Is there a newer version of an installed model, or a replacement engine when existing ones
+/// are retired?
+pub fn wanted(root: &Path) -> Result<bool> {
+    Ok(wanted_from(root, &published()?.1))
 }
 
 /// A model that can be picked in the app: published, or already on disk.
@@ -329,6 +360,21 @@ pub fn use_version(root: &Path, version: &str) -> Result<()> {
     activate(root, version)
 }
 
+fn file_url(base: &str, file: &File) -> Result<String> {
+    match file.url.as_deref() {
+        Some(url) => {
+            let ok = url.starts_with("https://")
+                || url.starts_with("http://127.0.0.1")
+                || url.starts_with("http://localhost");
+            if !ok {
+                bail!("Unsafe download URL for {}", file.name);
+            }
+            Ok(url.to_owned())
+        }
+        None => Ok(format!("{base}/{}", file.name)),
+    }
+}
+
 /// Download one published model and make it the active one.
 pub fn pull_one(
     root: &Path,
@@ -344,7 +390,8 @@ pub fn pull_one(
         &all,
         Some(&|m: &Manifest| m.version == version),
         &mut |file, part, progress| {
-            download(&format!("{base}/{}", file.name), part, file.size, progress)
+            let url = file_url(&base, file)?;
+            download(&url, part, file.size, progress)
         },
         progress,
     )?;
@@ -353,28 +400,33 @@ pub fn pull_one(
     Ok(version.to_owned())
 }
 
-/// Download the newer versions of the kinds of model on disk (the main one when there is
-/// none yet), keeping the model in use where it is still published.
+/// Download the newer versions of the kinds of model on disk (or the new replacement main
+/// model when existing engines are retired), keeping the active model where still published.
 pub fn pull_updates(root: &Path, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<String> {
     let (base, all) = published()?;
-    let have = kinds(root);
-    let main = all.first().map(|m| m.version.clone());
-    let pick = |m: &Manifest| {
-        if have.is_empty() {
-            Some(&m.version) == main.as_ref()
-        } else {
-            have.contains(&m.engine)
-        }
-    };
-    install(
+    pull_updates_from(
         root,
         &all,
-        Some(&pick),
-        &mut |file, part, progress| {
-            download(&format!("{base}/{}", file.name), part, file.size, progress)
+        &mut |file, part, p| {
+            let url = file_url(&base, file)?;
+            download(&url, part, file.size, p)
         },
         progress,
     )
+}
+
+fn pull_updates_from(
+    root: &Path,
+    all: &[Manifest],
+    fetch: Fetch,
+    progress: &mut dyn FnMut(&str, u64, u64),
+) -> Result<String> {
+    let chosen: Vec<String> = update_candidates(root, all)
+        .into_iter()
+        .map(|m| m.version.clone())
+        .collect();
+    let pick = |m: &Manifest| chosen.iter().any(|v| v == &m.version);
+    install(root, all, Some(&pick), fetch, progress)
 }
 
 /// Check GitHub for published models that are not here; download and verify them. A new
@@ -389,7 +441,8 @@ pub fn pull(root: &Path, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<Str
         &all,
         None,
         &mut |file, part, progress| {
-            download(&format!("{base}/{}", file.name), part, file.size, progress)
+            let url = file_url(&base, file)?;
+            download(&url, part, file.size, progress)
         },
         progress,
     )
@@ -460,6 +513,19 @@ fn install(
             activate(root, &manifest.version)?;
         }
     }
+    // Once the updated model is verified and active, drop rollback pointer to retired engines
+    // (e.g. old Whisper/Omnilingual after migrating to Frontier-only) so `tidy` frees them.
+    let published_engines: Vec<&Option<String>> = all.iter().map(|m| &m.engine).collect();
+    if let Ok(prev) = std::fs::read_to_string(root.join("previous")) {
+        let prev = prev.trim();
+        if !prev.is_empty()
+            && let Some(pm) = manifest_of(&root.join(prev))
+            && !pm.local
+            && !published_engines.contains(&&pm.engine)
+        {
+            let _ = std::fs::remove_file(root.join("previous"));
+        }
+    }
     tidy(root);
     current(root)
         .map(|(v, ..)| v)
@@ -477,6 +543,211 @@ fn activate(root: &Path, version: &str) -> Result<()> {
     write_atomic(&root.join("current"), version)?;
     tidy(root);
     Ok(())
+}
+
+/// Summary of an installed Transcribe model under `root`.
+#[derive(Clone, Debug)]
+pub struct ModelSummary {
+    pub version: String,
+    pub label: String,
+    pub active: bool,
+    pub local: bool,
+    pub engine: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub gguf: Option<serde_json::Value>,
+}
+
+/// Inspect every usable installed model on disk (sorted by version, active flagged).
+pub fn detailed_list(root: &Path) -> Vec<ModelSummary> {
+    let now = current(root).map(|(v, ..)| v);
+    let mut out: Vec<ModelSummary> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let version = entry.file_name().to_string_lossy().into_owned();
+            let manifest = manifest_of(&entry.path())?;
+            if !runs_here(&manifest) {
+                return None;
+            }
+            let file = manifest.files.iter().find(|f| f.role == "transcribe")?;
+            let path = entry.path().join(&file.name);
+            let meta = std::fs::metadata(&path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let engine = manifest.engine.clone().unwrap_or_else(|| {
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                {
+                    "frontier".to_owned()
+                } else {
+                    "whisper".to_owned()
+                }
+            });
+            let gguf = if engine == "frontier" {
+                crate::frontier::inspect(&path).ok()
+            } else {
+                None
+            };
+            Some(ModelSummary {
+                active: now.as_deref() == Some(version.as_str()),
+                label: manifest.label.unwrap_or_else(|| manifest.version.clone()),
+                version,
+                local: manifest.local,
+                engine,
+                path,
+                size: meta.len(),
+                gguf,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.version.cmp(&b.version));
+    out
+}
+
+/// Look up a specific installed model version by name under `root`.
+pub fn get_version(root: &Path, version: &str) -> Option<(String, PathBuf, Option<PathBuf>)> {
+    if !safe_name(version) {
+        return None;
+    }
+    let dir = root.join(version);
+    let manifest = manifest_of(&dir)?;
+    let path = |role: &str| {
+        manifest
+            .files
+            .iter()
+            .find(|f| f.role == role)
+            .map(|f| dir.join(&f.name))
+            .filter(|p| p.is_file())
+    };
+    let model = path("transcribe")?;
+    Some((version.to_owned(), model, path("vad")))
+}
+
+/// Validate a local Frontier `.gguf` file, install it into `root/<version>/`, and activate it.
+pub fn install_local_gguf(
+    root: &Path,
+    src: &Path,
+    version: Option<&str>,
+    label: Option<&str>,
+    vad: Option<&Path>,
+) -> Result<String> {
+    if !src.is_file() {
+        bail!("Model file does not exist: {}", src.display());
+    }
+    let info = crate::frontier::inspect(src)?;
+    if info["architecture"].as_str() != Some("omnilingual_wav2vec2_llama") {
+        bail!(
+            "Unsupported GGUF architecture: {}",
+            info["architecture"].as_str().unwrap_or("unknown")
+        );
+    }
+
+    let raw_name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("Invalid GGUF filename")?;
+    let default_ver = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("frontier-local")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ". _-".contains(c) && c != ' ' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let ver = version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(default_ver);
+    if !safe_name(&ver) {
+        bail!("Invalid model name '{ver}'; use letters, digits, '.', '_' or '-'");
+    }
+
+    let dir = root.join(&ver);
+    std::fs::create_dir_all(&dir)?;
+    let dst = dir.join(raw_name);
+    let same_file = std::fs::canonicalize(src)
+        .ok()
+        .zip(std::fs::canonicalize(&dst).ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same_file {
+        let tmp = dir.join(format!("{raw_name}.part"));
+        std::fs::copy(src, &tmp)?;
+        std::fs::rename(&tmp, &dst)?;
+    }
+
+    let size = std::fs::metadata(&dst)?.len();
+    let sha256 = sha256_file(&dst)?;
+    let mut files = vec![File {
+        role: "transcribe".into(),
+        name: raw_name.to_owned(),
+        size,
+        sha256,
+        ..Default::default()
+    }];
+
+    let vad_src = vad.map(Path::to_path_buf).or_else(|| {
+        src.parent()
+            .map(|p| p.join("vad.bin"))
+            .filter(|p| p.is_file())
+    });
+    if let Some(vs) = vad_src {
+        if !vs.is_file() {
+            bail!("VAD file does not exist: {}", vs.display());
+        }
+        let vad_dst = dir.join("vad.bin");
+        let same_vad = std::fs::canonicalize(&vs)
+            .ok()
+            .zip(std::fs::canonicalize(&vad_dst).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same_vad {
+            let tmp = dir.join("vad.bin.part");
+            std::fs::copy(&vs, &tmp)?;
+            std::fs::rename(&tmp, &vad_dst)?;
+        }
+        files.push(File {
+            role: "vad".into(),
+            name: "vad.bin".into(),
+            size: std::fs::metadata(&vad_dst)?.len(),
+            sha256: sha256_file(&vad_dst)?,
+            ..Default::default()
+        });
+    }
+
+    let model_label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            info["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "3Yiddish Frontier 7B v2".to_owned());
+
+    let manifest = Manifest {
+        version: ver.clone(),
+        files,
+        plain_text: true,
+        engine: Some("frontier".into()),
+        local: true,
+        label: Some(model_label),
+        ..Default::default()
+    };
+    let json = serde_json::to_string_pretty(&manifest)? + "\n";
+    write_atomic(&dir.join("model.json"), &json)?;
+    activate(root, &ver)?;
+    Ok(ver)
 }
 
 /// Delete the models nobody needs: not the active one, not the one before it, not one that
@@ -497,6 +768,27 @@ fn tidy(root: &Path) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// Delete an installed (non-active) model directory from `root` and clear stale `previous`.
+pub fn remove(root: &Path, version: &str) -> Result<()> {
+    if !safe_name(version) {
+        bail!("Invalid model version name '{version}'");
+    }
+    if current(root).is_some_and(|(cur, ..)| cur == version) {
+        bail!("Cannot remove the active model '{version}'; switch or rollback first");
+    }
+    let dir = root.join(version);
+    if !dir.is_dir() {
+        bail!("Model '{version}' is not installed");
+    }
+    std::fs::remove_dir_all(&dir).with_context(|| format!("Failed deleting model '{version}'"))?;
+    if let Ok(prev) = std::fs::read_to_string(root.join("previous"))
+        && prev.trim() == version
+    {
+        let _ = std::fs::remove_file(root.join("previous"));
+    }
+    Ok(())
 }
 
 /// Swap back to the previous model.
@@ -760,5 +1052,151 @@ mod tests {
         assert!(root.join("picked/w2").is_dir() && !root.join("picked/o2").exists());
         assert_eq!(kinds(&picked), vec![None]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn detailed_list_and_install_local_gguf_validate_inputs() {
+        let root = std::env::temp_dir().join(format!("3y-localgguf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let bad_file = root.join("not-a-model.gguf");
+        std::fs::write(&bad_file, b"BADGGUF").unwrap();
+        assert!(install_local_gguf(&root, &bad_file, Some("test-v"), None, None).is_err());
+
+        let m1 = published_model("w1", None);
+        let dir1 = root.join("w1");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::write(dir1.join("w1.bin"), "w1").unwrap();
+        std::fs::write(dir1.join("model.json"), serde_json::to_string(&m1).unwrap()).unwrap();
+        write_atomic(&root.join("current"), "w1").unwrap();
+
+        let list = detailed_list(&root);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].active);
+        assert_eq!(list[0].engine, "whisper");
+        assert!(get_version(&root, "w1").is_some());
+        assert!(get_version(&root, "missing").is_none());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migrating_to_frontier_only_offers_update_and_cleans_retired_models() {
+        let root = std::env::temp_dir().join(format!("3y-migrate-{}", uuid::Uuid::new_v4()));
+        let old_all = [
+            published_model("2026.11.18", None),
+            published_model("2026.11.18-omni", Some("omnilingual")),
+        ];
+        get(&root, &old_all);
+        if cfg!(feature = "omni") {
+            activate(&root, "2026.11.18-omni").unwrap();
+        }
+        assert!(root.join("2026.11.18").is_dir());
+
+        let frontier_all = [published_model("2026.12.11-frontier-v2", Some("frontier"))];
+        assert!(wanted_from(&root, &frontier_all));
+
+        let active = pull_updates_from(
+            &root,
+            &frontier_all,
+            &mut |file, part, _| Ok(std::fs::write(part, file.name.trim_end_matches(".bin"))?),
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(active, "2026.12.11-frontier-v2");
+        assert!(!wanted_from(&root, &frontier_all));
+        assert!(root.join("2026.12.11-frontier-v2").is_dir());
+        // Retired Whisper & Omnilingual folders (and stale rollback pointer) are cleaned automatically.
+        assert!(!root.join("2026.11.18").exists());
+        assert!(!root.join("2026.11.18-omni").exists());
+        assert!(!root.join("previous").exists());
+
+        // `remove` refuses removing active model, and deletes inactive ones cleanly.
+        assert!(remove(&root, "2026.12.11-frontier-v2").is_err());
+        let frontier_v3 = [published_model("2026.12.20-frontier-v3", Some("frontier"))];
+        pull_updates_from(
+            &root,
+            &frontier_v3,
+            &mut |file, part, _| Ok(std::fs::write(part, file.name.trim_end_matches(".bin"))?),
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(current(&root).unwrap().0, "2026.12.20-frontier-v3");
+        // Rollback between Frontier versions stays intact, and `remove` deletes old Frontier cleanly.
+        assert!(root.join("previous").is_file());
+        remove(&root, "2026.12.11-frontier-v2").unwrap();
+        assert!(!root.join("2026.12.11-frontier-v2").exists());
+        assert!(!root.join("previous").exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_url_prefers_explicit_url_and_rejects_insecure_schemes() {
+        let base = "https://github.com/TripleU613/3Yiddish/releases/download/model-latest";
+        let hf = File {
+            role: "transcribe".into(),
+            name: "model.gguf".into(),
+            url: Some(
+                "https://huggingface.co/TripleU613/3Yiddish-Frontier-7B/resolve/main/model.gguf"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            file_url(base, &hf).unwrap(),
+            "https://huggingface.co/TripleU613/3Yiddish-Frontier-7B/resolve/main/model.gguf"
+        );
+
+        let local_test = File {
+            role: "transcribe".into(),
+            name: "model.gguf".into(),
+            url: Some("http://127.0.0.1:8000/model.gguf".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            file_url(base, &local_test).unwrap(),
+            "http://127.0.0.1:8000/model.gguf"
+        );
+
+        let fallback = File {
+            role: "vad".into(),
+            name: "vad.bin".into(),
+            url: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            file_url(base, &fallback).unwrap(),
+            format!("{base}/vad.bin")
+        );
+
+        for bad in ["http://example.com/model.gguf", "file:///etc/passwd"] {
+            let f = File {
+                role: "transcribe".into(),
+                name: "model.gguf".into(),
+                url: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(file_url(base, &f).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn install_rejects_manifest_requiring_newer_app_version() {
+        let root = std::env::temp_dir().join(format!("3y-minver-{}", uuid::Uuid::new_v4()));
+        let mut manifest = published_model("2026.12.11-frontier-v2", Some("frontier"));
+        manifest.min_app_version = Some("99.0.0".into());
+        let err = install(
+            &root,
+            &[manifest],
+            None,
+            &mut |_, _, _| unreachable!("must fail before downloading"),
+            &mut |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("run `3yiddish update` first"),
+            "{err}"
+        );
     }
 }

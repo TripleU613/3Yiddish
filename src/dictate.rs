@@ -107,18 +107,33 @@ fn handle(stream: TcpStream, state: &Shared) -> Result<()> {
 }
 
 fn press(state: &Shared) {
-    let Ok(mut s) = state.lock() else { return };
-    if s.recorder.is_some() {
-        return; // key auto-repeat
-    }
-    match crate::audio::Recorder::start() {
-        Ok(r) => s.recorder = Some(Take::Pc(r)),
-        // Developer machines only (no PC mic there): the paired phone stands in.
-        Err(pc) if !std::path::Path::new("state/read-aloud.txt").is_file() => eprintln!("{pc}"),
-        Err(pc) => match phone_start(&s.server) {
-            Ok(take) => s.recorder = Some(take),
-            Err(phone) => eprintln!("{pc}\n(Phone: {phone})"),
-        },
+    let server = {
+        let Ok(mut s) = state.lock() else { return };
+        if s.recorder.is_some() {
+            return; // key auto-repeat
+        }
+        match crate::audio::Recorder::start() {
+            Ok(r) => {
+                s.recorder = Some(Take::Pc(r));
+                return;
+            }
+            // Developer machines only (no PC mic there): the paired phone stands in.
+            Err(pc) if !std::path::Path::new("state/read-aloud.txt").is_file() => {
+                eprintln!("{pc}");
+                return;
+            }
+            Err(pc) => (pc, s.server.clone()),
+        }
+    };
+    match phone_start(&server.1) {
+        Ok(take) => {
+            if let Ok(mut s) = state.lock()
+                && s.recorder.is_none()
+            {
+                s.recorder = Some(take);
+            }
+        }
+        Err(phone) => eprintln!("{}\n(Phone: {phone})", server.0),
     }
 }
 
@@ -225,7 +240,10 @@ fn transcribe(state: &Shared, pcm: &[f32]) -> Result<String> {
             crate::asr::preferred(),
         )?);
     }
-    s.engine.as_ref().unwrap().transcribe(pcm)
+    let Some(engine) = s.engine.as_ref() else {
+        anyhow::bail!("dictation engine missing");
+    };
+    engine.transcribe(pcm)
 }
 
 /// Put the text into the focused field. Wayland: `wtype` types it directly. Elsewhere: copy it

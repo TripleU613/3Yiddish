@@ -100,6 +100,7 @@ impl Check {
         }
     }
 
+    #[cfg(test)]
     pub fn words(&self) -> usize {
         self.starts.values().filter(|&&end| end).count()
     }
@@ -161,8 +162,11 @@ impl Check {
                 }
             }
             for (id, n) in seen {
-                if n >= 2 && (id as usize) < text {
-                    logits[id as usize] = f32::NEG_INFINITY;
+                if n >= 2
+                    && let Ok(index) = usize::try_from(id)
+                    && index < text
+                {
+                    logits[index] = f32::NEG_INFINITY;
                 }
             }
         }
@@ -171,7 +175,10 @@ impl Check {
         }
         let mut at = At::default();
         for &id in written {
-            match self.pieces.get(id as usize) {
+            match usize::try_from(id)
+                .ok()
+                .and_then(|idx| self.pieces.get(idx))
+            {
                 Some(p) if !p.is_empty() => {
                     self.feed(&mut at, p);
                 }

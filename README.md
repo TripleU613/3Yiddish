@@ -24,18 +24,14 @@ irm https://github.com/TripleU613/3Yiddish/releases/latest/download/install.ps1 
 ```
 
 That's it. It installs in seconds. The first time you open it, it asks whether to
-download the speech model (about 575 MB, one time; go make a coffee) and shows the
-download as it goes.
+download our **Frontier 7B** speech model (about `5.5 GB`, one file, zero Python; ~`6–8 GB`
+free RAM or VRAM recommended) and shows the download as it goes. Updating from an older
+version automatically switches to Frontier 7B and cleans up the retired Whisper/Omnilingual
+models.
 
-**Two models, one button.** Both are our own, trained on heimish Yiddish: one built on
-OpenAI's Whisper, one built on Meta's Omnilingual. They make different mistakes, so if one
-gets a recording wrong, click the model button at the top and try the other. The second
-one is downloaded only when you ask for it (about 1 GB). The
-Whisper-based one is the default and can use a graphics card; the Omnilingual-based one
-runs on the processor.
-
-Got a graphics card? The installer notices and gives you the GPU build, which is about ten
-times faster. A little GPU/CPU button on top shows which one is running; click it to switch.
+Got a graphics card? The installer gives you the GPU build (Vulkan on Linux/Windows, Metal on
+Mac), which runs more than `2×` faster than real time on GPU and falls back cleanly to CPU when
+needed. A little GPU/CPU button on top shows which one is running; click it to switch.
 On an Android phone it works inside Termux too. It needs the Termux:API app (from the same
 place you got Termux) for the microphone, and the installer tells you if it is missing. Tap
 the **arrow** at the top once so the Yiddish letters are drawn properly; Termux's own font stretches
@@ -48,8 +44,8 @@ them. (To undo: `rm ~/.termux/font.ttf; termux-reload-settings`.)
 ```
 
 Click the mic. Say something. Click stop. Watch the Yiddish appear, then click it to copy.
-Or hold **Space** to talk and let go to send.
-Your recording stays in the chat as a voice note, so you can play yourself back.
+Hold **Space** to talk and let go to send, or toggle **Live** mode for continuous hands-free
+transcription. Your recording stays in the chat as a voice note, so you can play yourself back.
 
 
 ![Recording: the bar is your voice](assets/readme/recording.png)
@@ -61,6 +57,9 @@ Rather stay in the terminal?
 ```sh
 3yiddish transcribe shiur.mp3
 ```
+
+Need to inspect, swap, or quantize local models? Use `3yiddish model list`, `3yiddish model use`,
+`3yiddish model install`, and `3yiddish model quantize`.
 
 **Type Yiddish anywhere (push-to-talk).** Run `3yiddish dictate`, then hold **F9** in any app
 (email, WhatsApp, Word, a forum), speak, and let go: the Yiddish is typed right where your cursor
@@ -74,9 +73,15 @@ answers, and our own translator, trained on heimish Yiddish, turns it into the Y
 actually write. It is new and it makes mistakes, so don't take its word on halacha. Phones
 don't get chat yet.
 
-One more thing:
-- **Local API.** `3yiddish serve`, then point any OpenAI-style transcription tool at
-  `http://127.0.0.1:8793`. If that sentence meant nothing to you, ignore it.
+**Local API & Android Keyboards:**
+- Run `3yiddish serve` and point any OpenAI-compatible transcription tool at
+  `http://127.0.0.1:8793/v1/audio/transcriptions` (accepts `WAV`, `MP3`, `FLAC`, `OGG/Opus`, `WebM`, and `M4A`).
+- To use full **Frontier 7B** voice typing from your Android phone inside open-source OpenAI-endpoint
+  voice keyboards (**Whisper To Input**, **BabbleScribe**, etc.) over Tailscale or local Wi-Fi:
+  ```sh
+  THREE_YIDDISH_API_TOKEN=your-24-plus-char-secret 3yiddish serve --listen 0.0.0.0:8793
+  ```
+  Then point the keyboard at `http://<your-computer-ip>:8793/v1/audio/transcriptions` with that bearer token. (FUTO Keyboard only supports offline small Whisper `.bin` files.)
 
 ## Updates? Automatic-ish
 

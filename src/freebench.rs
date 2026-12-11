@@ -162,7 +162,9 @@ pub fn apply(draft: &str, marks: &[Mark]) -> String {
 fn stamp(unix: u64) -> String {
     let (days, rest) = (unix / 86_400, unix % 86_400);
     // Days to a calendar date (Howard Hinnant's civil_from_days).
-    let z = days as i64 + 719_468;
+    let z = i64::try_from(days)
+        .unwrap_or(i64::MAX)
+        .saturating_add(719_468);
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;

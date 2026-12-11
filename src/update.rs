@@ -93,10 +93,12 @@ pub fn update() -> Result<Option<String>> {
     let base = format!("https://github.com/{REPO}/releases/download/v{version}");
     let download = reqwest::blocking::Client::builder()
         .user_agent(concat!("3yiddish/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(None)
         .build()?;
     let sums = download
         .get(format!("{base}/SHA256SUMS"))
+        .timeout(std::time::Duration::from_secs(30))
         .send()?
         .error_for_status()?
         .text()?;
@@ -105,7 +107,7 @@ pub fn update() -> Result<Option<String>> {
         .find_map(|l| {
             l.split_once("  ")
                 .filter(|(_, name)| name.trim() == asset)
-                .map(|(h, _)| h.to_owned())
+                .map(|(h, _)| h.trim().to_owned())
         })
         .context("The release has no checksum for this platform")?;
     let bytes = download
@@ -117,7 +119,7 @@ pub fn update() -> Result<Option<String>> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    if got != want {
+    if !got.eq_ignore_ascii_case(&want) {
         bail!("The downloaded update failed its checksum; nothing was changed");
     }
     let tmp = std::env::temp_dir().join(format!("3yiddish-update-{}{exe}", uuid::Uuid::new_v4()));

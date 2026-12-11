@@ -285,7 +285,7 @@ static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 /// chat address, the translator's address). Blocks while they start (the thinker loads its
 /// model, which takes a while the first time). `gpu`: let the thinker use the graphics card.
 pub fn ensure(gpu: bool) -> Result<(String, String)> {
-    let mut slot = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = RUNNING.lock().expect("chat helper mutex poisoned");
     if let Some(running) = slot.as_mut() {
         let alive = running.thinker.try_wait().ok().flatten().is_none()
             && running.translator.try_wait().ok().flatten().is_none();
@@ -425,12 +425,16 @@ fn wait_ready(child: &mut Child, url: &str, limit: Duration) -> Result<()> {
 
 /// Stop the helpers (they start again with the next message).
 pub fn stop() {
-    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Ok(mut slot) = RUNNING.lock() {
+        *slot = None;
+    }
 }
 
 /// Stop the helpers when chat has not been used for `after`.
 pub fn rest_if_idle(after: Duration) {
-    let mut slot = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut slot) = RUNNING.lock() else {
+        return;
+    };
     if slot.as_ref().is_some_and(|r| r.used.elapsed() >= after) {
         *slot = None;
     }
@@ -442,7 +446,14 @@ pub fn stop_stale() {
     let Ok(pids) = std::fs::read_to_string(&file) else {
         return;
     };
-    for pid in pids.split_whitespace() {
+    for raw_pid in pids.split_whitespace() {
+        let Ok(pid_num) = raw_pid.parse::<u32>() else {
+            continue;
+        };
+        if pid_num == 0 {
+            continue;
+        }
+        let pid = pid_num.to_string();
         // Only our own helpers, never another program that reused the number.
         let name = if cfg!(windows) {
             Command::new("tasklist")
@@ -451,7 +462,7 @@ pub fn stop_stale() {
         } else {
             // The whole command line: on some systems the short name is cut off.
             Command::new("ps")
-                .args(["-p", pid, "-o", "command="])
+                .args(["-p", &pid, "-o", "command="])
                 .output()
         };
         let ours = name.is_ok_and(|out| {
@@ -460,9 +471,9 @@ pub fn stop_stale() {
         });
         if ours {
             let _ = if cfg!(windows) {
-                Command::new("taskkill").args(["/PID", pid, "/F"]).status()
+                Command::new("taskkill").args(["/PID", &pid, "/F"]).status()
             } else {
-                Command::new("kill").arg(pid).status()
+                Command::new("kill").arg(&pid).status()
             };
         }
     }

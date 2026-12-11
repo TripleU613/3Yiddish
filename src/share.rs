@@ -121,7 +121,7 @@ pub fn accept_contribute_at(
 fn millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 /// An item's name starts with the millisecond it was queued and a count, so names sort in
 /// the order items came, also two in the same millisecond.
@@ -198,7 +198,10 @@ pub fn wav_seconds(path: &Path) -> Option<f32> {
             }
             _ => {}
         }
-        at += 8 + size as usize + (size as usize & 1);
+        at = usize::try_from(size)
+            .ok()
+            .and_then(|s| 8usize.checked_add(s).and_then(|n| n.checked_add(s & 1)))
+            .and_then(|step| at.checked_add(step))?;
     }
     None
 }
@@ -324,8 +327,9 @@ impl Queue {
         let items = self.items();
         let oldest = items.first().map(|i| i.at);
         items.len() >= BATCH
-            || oldest
-                .is_some_and(|at| all || millis().saturating_sub(at) >= WAIT.as_millis() as u64)
+            || oldest.is_some_and(|at| {
+                all || u128::from(millis().saturating_sub(at)) >= WAIT.as_millis()
+            })
     }
 }
 
@@ -351,7 +355,8 @@ pub fn body(items: &[Item]) -> Result<Vec<u8>> {
         "app": env!("CARGO_PKG_VERSION"),
         "items": entries,
     }))?;
-    let mut body = (manifest.len() as u32).to_be_bytes().to_vec();
+    let len = u32::try_from(manifest.len()).context("Payload exceeds 4 GiB")?;
+    let mut body = len.to_be_bytes().to_vec();
     body.extend(manifest);
     body.extend(sound);
     Ok(body)
@@ -444,8 +449,14 @@ pub async fn send(queue: &Queue, relay: &str, all: bool, still_on: fn() -> bool)
 pub(crate) fn alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: signal 0 only asks whether the process exists.
-        let found = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw <= 0 {
+            return false;
+        }
+        // SAFETY: `raw > 0` and signal 0 only asks whether that single process exists.
+        let found = unsafe { libc::kill(raw, 0) } == 0;
         found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
     #[cfg(not(unix))]
@@ -501,7 +512,13 @@ pub(crate) mod tests {
         }
     }
     pub(crate) fn wav(seconds: f32) -> Vec<u8> {
-        crate::asr::wav(&vec![0.0; (16_000.0 * seconds) as usize]).unwrap()
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "test fixture uses small non-negative durations"
+        )]
+        let samples = (16_000.0 * seconds.max(0.0)) as usize;
+        crate::asr::wav(&vec![0.0; samples]).unwrap()
     }
 
     #[test]
@@ -732,5 +749,12 @@ pub(crate) mod tests {
         let (unreadable, _) = stub(400).await;
         assert_eq!(send(&queue, &unreadable, true, on).await, 0);
         assert!(queue.items().is_empty());
+    }
+
+    #[test]
+    fn alive_rejects_invalid_and_detects_self() {
+        assert!(!alive(0));
+        assert!(!alive(u32::MAX));
+        assert!(alive(std::process::id()));
     }
 }

@@ -55,14 +55,45 @@ fn glyph(letter: char) -> [&'static str; 7] {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 0.0..=255.0 before converting to u8"
+)]
+fn clamp_u8(value: f32) -> u8 {
+    value.clamp(0.0, 255.0) as u8
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped non-negative pixel coordinate fits u32"
+)]
+fn clamp_u32(value: f32) -> u32 {
+    value.clamp(0.0, u32::MAX as f32) as u32
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped image overlay coordinate fits i64"
+)]
+fn clamp_i64(value: f32) -> i64 {
+    value.clamp(i64::MIN as f32, i64::MAX as f32) as i64
+}
+
+fn alpha_16(inside: u32) -> u8 {
+    u8::try_from(inside.min(16) * 255 / 16).unwrap_or(255)
+}
+
 fn shade(color: Rgb, factor: f32) -> Rgba<u8> {
-    let c = |v: u8| (v as f32 * factor).min(255.0) as u8;
+    let c = |v: u8| clamp_u8(f32::from(v) * factor);
     Rgba([c(color[0]), c(color[1]), c(color[2]), 255])
 }
 
 /// Flat pixels; `depth` adds a dark drop shadow that many pixels down and right.
 fn finish(face: &[Vec<Option<Rgb>>], depth: u32) -> RgbaImage {
-    let (h, w) = (face.len() as u32, face[0].len() as u32);
+    let h = u32::try_from(face.len()).unwrap_or(u32::MAX);
+    let w = u32::try_from(face[0].len()).unwrap_or(u32::MAX);
     let at = |x: u32, y: u32| face[y as usize][x as usize];
     let mut image = RgbaImage::new(w, h);
     for y in 0..h {
@@ -267,6 +298,20 @@ pub fn icon(name: &str, color: Rgb) -> RgbaImage {
             ".....##.....",
             "...######...",
         ],
+        "live" => [
+            "...######...",
+            ".##########.",
+            ".###....###.",
+            "###......###",
+            "##..####..##",
+            "##..####..##",
+            "##..####..##",
+            "##..####..##",
+            "###......###",
+            ".###....###.",
+            ".##########.",
+            "...######...",
+        ],
         "stop" => [
             "............",
             ".##########.",
@@ -354,7 +399,6 @@ pub fn icon(name: &str, color: Rgb) -> RgbaImage {
         ],
         // Something to get: an arrow coming down into a tray.
         "download" => [
-            "............",
             ".....##.....",
             ".....##.....",
             ".....##.....",
@@ -362,24 +406,25 @@ pub fn icon(name: &str, color: Rgb) -> RgbaImage {
             "...######...",
             "....####....",
             ".....##.....",
-            ".#........#.",
-            ".#........#.",
-            ".##########.",
             "............",
+            "##........##",
+            "##........##",
+            "############",
+            ".##########.",
         ],
         "refresh" => [
-            "....####.#..",
-            "..##....###.",
-            ".#.....####.",
-            ".#..........",
-            "#...........",
-            "#..........#",
-            "#..........#",
-            "#..........#",
-            ".#........#.",
-            ".#........#.",
-            "..##....##..",
-            "....####....",
+            "...#####..##",
+            "..#######.##",
+            ".##.....####",
+            "##......####",
+            "##.....#####",
+            "##..........",
+            "##..........",
+            "##........##",
+            "##........##",
+            ".###....###.",
+            "..########..",
+            "...######...",
         ],
         _ => [
             "##........##",
@@ -444,11 +489,7 @@ pub fn cap(width: u32, height: u32, color: Rgb, left: bool, top: bool, bottom: b
                     inside += u32::from(!out);
                 }
             }
-            image.put_pixel(
-                x,
-                y,
-                Rgba([color[0], color[1], color[2], (inside * 255 / 16) as u8]),
-            );
+            image.put_pixel(x, y, Rgba([color[0], color[1], color[2], alpha_16(inside)]));
         }
     }
     image
@@ -477,11 +518,7 @@ pub fn half_cap(width: u32, height: u32, color: Rgb, left: bool, top: bool) -> R
                     inside += u32::from(filled);
                 }
             }
-            image.put_pixel(
-                x,
-                y,
-                Rgba([color[0], color[1], color[2], (inside * 255 / 16) as u8]),
-            );
+            image.put_pixel(x, y, Rgba([color[0], color[1], color[2], alpha_16(inside)]));
         }
     }
     image
@@ -513,11 +550,7 @@ fn plate(
                     inside += u32::from(filled);
                 }
             }
-            image.put_pixel(
-                x,
-                y,
-                Rgba([fill[0], fill[1], fill[2], (inside * 255 / 16) as u8]),
-            );
+            image.put_pixel(x, y, Rgba([fill[0], fill[1], fill[2], alpha_16(inside)]));
         }
     }
     image
@@ -536,7 +569,7 @@ pub fn button(width: u32, height: u32, name: &str, color: Rgb, fill: Rgb) -> Rgb
         fill,
     );
     let icon = icon(name, color);
-    let scale = ((tile * 0.62) as u32 / icon.width()).max(1);
+    let scale = (clamp_u32(tile * 0.62) / icon.width()).max(1);
     let scaled = image::imageops::resize(
         &icon,
         icon.width() * scale,
@@ -597,16 +630,17 @@ pub fn wave(
     let mut image = band(width, height, background);
     let middle = height as f32 / 2.0;
     if peaks.is_empty() {
-        let knob = (done.clamp(0.0, 1.0) * (width as f32 - 8.0) + 4.0) as i64;
+        let knob = clamp_i64(done.clamp(0.0, 1.0) * (width as f32 - 8.0) + 4.0);
+        let mid = clamp_u32(middle);
         for x in 2..width.saturating_sub(2) {
-            let color = if (x as i64) < knob { played } else { rest };
-            for y in (middle as u32).saturating_sub(1)..=(middle as u32) {
+            let color = if i64::from(x) < knob { played } else { rest };
+            for y in mid.saturating_sub(1)..=mid {
                 image.put_pixel(x, y, shade(color, 1.0));
             }
         }
         for y in 0..height {
             for x in 0..width {
-                let d = ((x as i64 - knob) as f32).hypot(y as f32 + 0.5 - middle);
+                let d = ((i64::from(x) - knob) as f32).hypot(y as f32 + 0.5 - middle);
                 if d <= 4.5 {
                     image.put_pixel(x, y, shade(played, 1.0));
                 }
@@ -624,7 +658,10 @@ pub fn wave(
         } else {
             rest
         };
-        let (top, bottom) = ((middle - tall / 2.0) as u32, (middle + tall / 2.0) as u32);
+        let (top, bottom) = (
+            clamp_u32(middle - tall / 2.0),
+            clamp_u32(middle + tall / 2.0),
+        );
         for y in top..bottom.min(height) {
             for dx in 0..3 {
                 // Clip the corners so each bar has soft ends.
@@ -665,11 +702,7 @@ pub fn bar_end(width: u32, height: u32, color: Rgb, left: bool) -> RgbaImage {
                     inside += u32::from(filled);
                 }
             }
-            image.put_pixel(
-                x,
-                y,
-                Rgba([color[0], color[1], color[2], (inside * 255 / 16) as u8]),
-            );
+            image.put_pixel(x, y, Rgba([color[0], color[1], color[2], alpha_16(inside)]));
         }
     }
     image

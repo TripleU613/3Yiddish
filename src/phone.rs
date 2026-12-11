@@ -6,17 +6,22 @@
 //! gets an empty "not found". Phone browsers give the microphone only to a secure page, so
 //! the link goes over Tailscale HTTPS when this computer has it; otherwise it is plain HTTP
 //! on the private network and the page records with the phone's own recorder instead.
+mod gateway;
+mod tailscale;
+
+pub use gateway::gateway;
+pub(crate) use gateway::relay;
+
 use crate::{
     freebench::{self, Store},
     service::App,
 };
 use axum::{
     Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{HeaderName, HeaderValue, StatusCode, header},
+    extract::{DefaultBodyLimit, Query, Request, State},
+    http::StatusCode,
     middleware::{self, Next},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -27,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const AUDIO_LIMIT: usize = 25 * 1024 * 1024;
+pub(super) const AUDIO_LIMIT: usize = 25 * 1024 * 1024;
 /// The phone page's own port on this computer, and the Tailscale HTTPS port in front of it.
 const PORT: u16 = 8796;
 const HTTPS_PORT: u16 = 8443;
@@ -53,17 +58,17 @@ pub fn owner() -> bool {
 
 #[derive(Clone)]
 pub struct PairHub {
-    state: Arc<Mutex<Hub>>,
+    pub(super) state: Arc<Mutex<Hub>>,
     /// One change to the free bench at a time.
-    store: Arc<tokio::sync::Mutex<()>>,
+    pub(super) store: Arc<tokio::sync::Mutex<()>>,
     /// Where the takes are kept.
     folder: Arc<std::path::PathBuf>,
     /// Demo mode (THREE_YIDDISH_DEMO): canned drafts in a throwaway folder, never the real set.
-    demo: bool,
+    pub(super) demo: bool,
     /// Tests switch the playground on without the marker file.
     on: Option<bool>,
     /// How many takes make the set; 0 for a contributor, who just records as many as he likes.
-    goal: usize,
+    pub(super) goal: usize,
 }
 impl Default for PairHub {
     fn default() -> Self {
@@ -86,10 +91,10 @@ impl Default for PairHub {
     }
 }
 #[derive(Default)]
-struct Hub {
+pub(super) struct Hub {
     open: Option<Open>,
     /// When the phone last asked for anything.
-    seen: Option<Instant>,
+    pub(super) seen: Option<Instant>,
     /// The idea on the Record screen (a line of `IDEAS`), the same on the phone and in the app.
     idea: Option<usize>,
 }
@@ -104,7 +109,7 @@ fn ideas() -> Vec<&'static str> {
         .collect()
 }
 /// Demo mode's drafts: the app's own demo lines, so nothing here passes for a real one.
-const DEMO_DRAFTS: [&str; 3] = [
+pub(super) const DEMO_DRAFTS: [&str; 3] = [
     "א גוטן טאג, וואס מאכט איר?",
     "דאס איז א פרובע פון דעם עקראן, נישט קיין אמת'ע איבערשרייבונג.",
     "ווען מען רעדט אריין אין מיקראפאן, שרייבט עס זיך אויס דא אויף דער רעכטער זייט, שורה נאך שורה.",
@@ -132,11 +137,11 @@ impl IntoResponse for PairError {
             .into_response()
     }
 }
-type Result<T> = std::result::Result<T, PairError>;
-fn fail(code: StatusCode, message: impl Into<String>) -> PairError {
+pub(super) type Result<T> = std::result::Result<T, PairError>;
+pub(super) fn fail(code: StatusCode, message: impl Into<String>) -> PairError {
     PairError(code, message.into())
 }
-fn broken(error: impl std::fmt::Display) -> PairError {
+pub(super) fn broken(error: impl std::fmt::Display) -> PairError {
     fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
 }
 
@@ -182,203 +187,6 @@ fn new_code(mut random: u128) -> String {
         .collect()
 }
 
-/// This computer on Tailscale, as far as the pairing needs to know.
-struct Node {
-    name: String,
-    ip: IpAddr,
-    /// HTTPS certificates are switched on for the tailnet.
-    certificates: bool,
-}
-mod tailscale {
-    use super::Node;
-    use std::{
-        io::Read,
-        process::{Command, Stdio},
-        sync::{Arc, Mutex},
-        time::{Duration, Instant},
-    };
-
-    /// Run the `tailscale` command (or the one named in THREE_YIDDISH_TAILSCALE) without a
-    /// keyboard and with a deadline: it can sit waiting for a consent that nobody will give.
-    /// None when there is no such command. Otherwise (it succeeded, everything it printed).
-    pub fn run(args: &[&str], limit: Duration) -> Option<(bool, String)> {
-        let program =
-            std::env::var_os("THREE_YIDDISH_TAILSCALE").unwrap_or_else(|| "tailscale".into());
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
-        // Read both while it runs, so a long answer never blocks it. What was said is
-        // gathered in one place and taken when the command is over, without waiting for its
-        // output to close: something it started may hold that open for long.
-        let said = Arc::new(Mutex::new(Vec::new()));
-        let readers: Vec<_> = [
-            child
-                .stdout
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-            child
-                .stderr
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|mut pipe| {
-            let said = said.clone();
-            std::thread::spawn(move || {
-                let mut chunk = [0u8; 4096];
-                while let Ok(n) = pipe.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    said.lock().unwrap().extend_from_slice(&chunk[..n]);
-                }
-            })
-        })
-        .collect();
-        let deadline = Instant::now() + limit;
-        let ok = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(40))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-            }
-        };
-        // Its last words, when the output closes promptly (the usual case).
-        let settle = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < settle && readers.iter().any(|r| !r.is_finished()) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let said = String::from_utf8_lossy(&said.lock().unwrap()).into_owned();
-        Some((ok, said))
-    }
-
-    /// This computer's Tailscale name and address, when Tailscale is installed and connected.
-    pub fn node() -> Option<Node> {
-        let (ok, said) = run(
-            &["status", "--json", "--peers=false"],
-            Duration::from_secs(5),
-        )?;
-        let status: serde_json::Value = serde_json::from_str(&said).ok().filter(|_| ok)?;
-        if status["BackendState"] != "Running" {
-            return None;
-        }
-        let name = status["Self"]["DNSName"].as_str()?.trim_end_matches('.');
-        let ip = status["Self"]["TailscaleIPs"]
-            .as_array()?
-            .iter()
-            .filter_map(|ip| ip.as_str()?.parse::<std::net::IpAddr>().ok())
-            .find(std::net::IpAddr::is_ipv4)?;
-        Some(Node {
-            name: name.to_owned(),
-            ip,
-            certificates: !name.is_empty()
-                && status["CertDomains"]
-                    .as_array()
-                    .is_some_and(|domains| !domains.is_empty()),
-        })
-    }
-
-    /// Put the page behind Tailscale HTTPS on `https`. On failure: what the owner can do.
-    pub fn serve(https: u16, local: u16) -> Result<(), String> {
-        let port = format!("--https={https}");
-        let target = format!("http://127.0.0.1:{local}");
-        if let Some((true, said)) = run(&["serve", "status", "--json"], Duration::from_secs(5))
-            && taken(&said, https, &target)
-        {
-            return Err(format!(
-                "Tailscale port {https} already serves something else, so it was left alone.\nSet another https_port under [phone] in config.toml, then pair again."
-            ));
-        }
-        let Some((ok, said)) = run(&["serve", "--bg", &port, &target], Duration::from_secs(15))
-        else {
-            return Err("Tailscale is not installed.".into());
-        };
-        if ok {
-            return Ok(());
-        }
-        Err(advice(&said))
-    }
-
-    /// Does the serve config (`tailscale serve status --json`) already use this HTTPS port
-    /// for something that is not our page? Ours left over from a crash does not count.
-    pub fn taken(status: &str, https: u16, target: &str) -> bool {
-        let Ok(status) = serde_json::from_str::<serde_json::Value>(status) else {
-            return false;
-        };
-        let port = https.to_string();
-        if status["TCP"].get(&port).is_none() {
-            return false;
-        }
-        let suffix = format!(":{port}");
-        let mut ours = false;
-        for (host, site) in status["Web"].as_object().into_iter().flatten() {
-            if !host.ends_with(&suffix) {
-                continue;
-            }
-            for handler in site["Handlers"].as_object().into_iter().flatten() {
-                if handler.1["Proxy"] != target {
-                    return true;
-                }
-                ours = true;
-            }
-        }
-        !ours
-    }
-
-    /// Tailscale's refusal, as one thing to do.
-    pub fn advice(said: &str) -> String {
-        if said.contains("--operator") || said.contains("Access denied") {
-            let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
-            return format!(
-                "For a secure link, allow Tailscale once, then pair again:\nsudo tailscale set --operator={user}"
-            );
-        }
-        if let Some(link) = said
-            .split_whitespace()
-            .find(|word| word.starts_with("https://login.tailscale.com/"))
-        {
-            return format!(
-                "For a secure link, switch on Tailscale Serve, then pair again:\n{link}"
-            );
-        }
-        let first = said
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("it gave no answer");
-        format!("Tailscale could not open a secure link: {first}")
-    }
-
-    /// Take the page off Tailscale again: this port's entry only, never the whole config.
-    pub fn unserve(https: u16) {
-        let port = format!("--https={https}");
-        let _ = run(&["serve", &port, "off"], Duration::from_secs(10));
-    }
-}
-
-/// This computer's address on the local network: the one it would reach the internet from.
-/// Nothing is sent; connecting a UDP socket only picks the route.
-fn lan_address() -> Option<IpAddr> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?;
-    let ip = socket.local_addr().ok()?.ip();
-    match ip {
-        IpAddr::V4(v4) if v4.is_private() => Some(ip),
-        _ => None,
-    }
-}
-
 /// A Tailscale entry left behind by a run that ended without tidying up (a closed window, a
 /// crash) is taken down. Called when the service starts, before anything can pair.
 pub fn reconcile() {
@@ -422,7 +230,7 @@ impl PairHub {
     fn on(&self) -> bool {
         self.on.unwrap_or_else(playground)
     }
-    fn takes(&self) -> Store {
+    pub(super) fn takes(&self) -> Store {
         Store::new(self.folder.as_ref())
     }
     /// Demo mode starts with one take fixed and one to review, so every screen can be judged
@@ -452,29 +260,29 @@ impl PairHub {
         let _ = store.add(&pcm, DEMO_DRAFTS[2], model);
     }
     /// The idea now on the Record screen; one is picked when there is none yet.
-    fn idea(&self) -> &'static str {
+    pub(super) fn idea(&self) -> &'static str {
         let ideas = ideas();
         if ideas.is_empty() {
             return "";
         }
-        let mut hub = self.state.lock().unwrap();
+        let mut hub = self.state.lock().expect("pair hub mutex poisoned");
         let at = *hub
             .idea
             .get_or_insert_with(|| (uuid::Uuid::new_v4().as_u128() % ideas.len() as u128) as usize);
         ideas[at % ideas.len()]
     }
     /// Another idea, never the same one twice in a row; both screens show it from now on.
-    fn next_idea(&self) -> &'static str {
+    pub(super) fn next_idea(&self) -> &'static str {
         let count = ideas().len();
         if count > 1 {
-            let mut hub = self.state.lock().unwrap();
+            let mut hub = self.state.lock().expect("pair hub mutex poisoned");
             let step = 1 + (uuid::Uuid::new_v4().as_u128() % (count as u128 - 1)) as usize;
             hub.idea = Some(hub.idea.map_or(step, |now| now + step) % count);
         }
         self.idea()
     }
     fn snapshot(&self) -> Value {
-        let hub = self.state.lock().unwrap();
+        let hub = self.state.lock().expect("pair hub mutex poisoned");
         let (takes, all) = self.takes().count();
         let mut value = json!({
             "playground": playground(),
@@ -499,7 +307,13 @@ impl PairHub {
         if !playground() {
             return Err(fail(StatusCode::NOT_FOUND, "The playground is off"));
         }
-        if self.state.lock().unwrap().open.is_some() {
+        if self
+            .state
+            .lock()
+            .expect("pair hub mutex poisoned")
+            .open
+            .is_some()
+        {
             return Ok(self.snapshot());
         }
         let code = code().map_err(broken)?;
@@ -559,7 +373,7 @@ impl PairHub {
                 None,
             ),
             None => {
-                let ip = lan_address().ok_or_else(|| {
+                let ip = tailscale::lan_address().ok_or_else(|| {
                     fail(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "This computer is not on a network the phone can reach",
@@ -586,7 +400,7 @@ impl PairHub {
                 eprintln!("Phone page stopped: {error}");
             }
         });
-        let mut hub = self.state.lock().unwrap();
+        let mut hub = self.state.lock().expect("pair hub mutex poisoned");
         hub.seen = None;
         hub.open = Some(Open {
             url: format!("{origin}/{code}/"),
@@ -606,7 +420,12 @@ impl PairHub {
     /// Stop serving the page. `forget` also throws the link's code away (Unpair); without it
     /// the same link works again the next time the app pairs (quitting the app).
     async fn close(&self, forget: bool) -> Value {
-        let open = self.state.lock().unwrap().open.take();
+        let open = self
+            .state
+            .lock()
+            .expect("pair hub mutex poisoned")
+            .open
+            .take();
         if let Some(open) = open {
             let _ = open.stop.send(());
             if let Some(port) = open.https_port {
@@ -640,15 +459,18 @@ async fn switched_on(State(app): State<App>, request: Request, next: Next) -> Re
 /// writer. These requests do not count as the phone being there.
 pub fn controller(app: App) -> Router<App> {
     let playground = Router::new()
-        .route("/v1/playground/state", get(state))
+        .route("/v1/playground/state", get(gateway::state))
         .route(
             "/v1/playground/takes",
-            post(upload).layer(DefaultBodyLimit::max(AUDIO_LIMIT)),
+            post(gateway::upload).layer(DefaultBodyLimit::max(AUDIO_LIMIT)),
         )
-        .route("/v1/playground/takes/{n}", post(review).delete(remove))
-        .route("/v1/playground/audio/{n}", get(audio))
-        .route("/v1/playground/idea", post(another_idea))
-        .route("/v1/playground/send", post(send))
+        .route(
+            "/v1/playground/takes/{n}",
+            post(gateway::review).delete(gateway::remove),
+        )
+        .route("/v1/playground/audio/{n}", get(gateway::audio))
+        .route("/v1/playground/idea", post(gateway::another_idea))
+        .route("/v1/playground/send", post(gateway::send))
         .route_layer(middleware::from_fn_with_state(app, switched_on));
     Router::new().merge(playground).route(
         "/v1/pair",
@@ -660,319 +482,6 @@ pub fn controller(app: App) -> Router<App> {
                 },
             ),
     )
-}
-
-/// A take as the page gets it: the stored fields plus the draft split into words.
-fn shown(take: &freebench::Take) -> Value {
-    let mut value = serde_json::to_value(take).unwrap_or_default();
-    value["words"] = json!(freebench::words(&take.draft));
-    value
-}
-async fn state(State(app): State<App>) -> Result<Json<Value>> {
-    let _guard = app.phone.store.lock().await;
-    let takes = app.phone.takes().load().map_err(broken)?;
-    Ok(Json(json!({
-        "goal": app.phone.goal,
-        "reasons": freebench::REASONS,
-        "items": takes.iter().map(shown).collect::<Vec<_>>(),
-        "idea": app.phone.idea(),
-        "demo": app.phone.demo,
-        // A contributor's takes can be sent; the owner's own set never is.
-        "can_send": app.phone.goal == 0,
-        "name": std::fs::read_to_string(crate::paths::contributor_name()).unwrap_or_default().trim(),
-    })))
-}
-
-/// Where contributors' takes go: a small relay that hands them to the project's dataset for
-/// review. `$THREE_YIDDISH_RELAY` names another one (tests).
-pub(crate) fn relay() -> String {
-    std::env::var("THREE_YIDDISH_RELAY")
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-        .unwrap_or_else(|| RELAY.to_owned())
-        .trim_end_matches('/')
-        .to_owned()
-}
-const RELAY: &str = "https://3yiddish.tripleu.org";
-/// The most takes in one request to the relay; a Send makes as many requests as it takes.
-const SEND_MOST: usize = 20;
-/// The most requests one Send makes (the rest go with the next Send).
-const SEND_ROUNDS: usize = 10;
-
-#[derive(Deserialize)]
-struct Sending {
-    name: String,
-}
-/// Send: the contributor's reviewed takes that were not sent yet go to the relay, under the
-/// name given. Only what he pressed Send for, and never the owner's own set.
-async fn send(State(app): State<App>, Json(sending): Json<Sending>) -> Result<Json<Value>> {
-    if app.phone.goal != 0 {
-        return Err(fail(StatusCode::FORBIDDEN, "This set is not sent anywhere"));
-    }
-    if app.phone.demo && std::env::var_os("THREE_YIDDISH_RELAY").is_none() {
-        return Err(fail(StatusCode::FORBIDDEN, "Demo mode: nothing is sent"));
-    }
-    let name: String = sending
-        .name
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if name.is_empty() || name.chars().count() > 40 {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "Give a name, up to 40 letters (any name will do)",
-        ));
-    }
-    let _ = std::fs::write(crate::paths::contributor_name(), &name);
-    // The relay may be waking up: its first answer can take a while.
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(broken)?;
-    let mut sent = 0;
-    for round in 0..SEND_ROUNDS {
-        let takes = {
-            let _guard = app.phone.store.lock().await;
-            let mut takes = app.phone.takes().unsent().map_err(broken)?;
-            takes.truncate(SEND_MOST);
-            takes
-        };
-        if takes.is_empty() {
-            break;
-        }
-        match send_round(&app, &client, &name, &takes).await {
-            Ok(place) => {
-                let done: Vec<(u32, String)> =
-                    takes.iter().map(|t| (t.n, t.updated.clone())).collect();
-                let _guard = app.phone.store.lock().await;
-                app.phone.takes().mark_sent(&done, &place).map_err(broken)?;
-                sent += takes.len();
-            }
-            // What went before this round stays sent; the rest goes with the next Send.
-            Err(_) if round > 0 => break,
-            Err(error) => return Err(error),
-        }
-    }
-    if sent == 0 {
-        return Err(fail(StatusCode::BAD_REQUEST, "Nothing new to send"));
-    }
-    let left = {
-        let _guard = app.phone.store.lock().await;
-        app.phone.takes().unsent().map_err(broken)?.len()
-    };
-    Ok(Json(json!({"sent": sent, "left": left})))
-}
-
-/// One request to the relay: 4 bytes (the manifest's length), the manifest (who, and each
-/// take with its recording's size and SHA-256), then the recordings. Says where they went.
-async fn send_round(
-    app: &App,
-    client: &reqwest::Client,
-    name: &str,
-    takes: &[freebench::Take],
-) -> Result<String> {
-    use sha2::Digest;
-    let mut entries = Vec::new();
-    let mut sound = Vec::new();
-    for take in takes {
-        let bytes = tokio::fs::read(app.phone.takes().audio(take.n))
-            .await
-            .map_err(broken)?;
-        let sum: String = sha2::Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        entries.push(json!({"take": take, "size": bytes.len(), "sha256": sum}));
-        sound.extend(bytes);
-    }
-    let manifest = serde_json::to_vec(&json!({
-        "name": name,
-        "app": env!("CARGO_PKG_VERSION"),
-        "takes": entries,
-    }))
-    .map_err(broken)?;
-    let mut body = (manifest.len() as u32).to_be_bytes().to_vec();
-    body.extend(manifest);
-    body.extend(sound);
-    let response = client
-        .post(format!("{}/send", relay()))
-        .header("content-type", "application/octet-stream")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| {
-            fail(
-                StatusCode::BAD_GATEWAY,
-                if e.is_timeout() || e.is_connect() {
-                    "Could not reach 3Yiddish. Check the internet connection and try again."
-                        .to_owned()
-                } else {
-                    format!("Sending failed: {e}")
-                },
-            )
-        })?;
-    let status = response.status();
-    let answer: Value = response.json().await.unwrap_or_default();
-    if !status.is_success() {
-        let why = answer["error"].as_str().unwrap_or("try again later");
-        return Err(fail(
-            StatusCode::BAD_GATEWAY,
-            format!("3Yiddish did not take them: {why}"),
-        ));
-    }
-    Ok(answer["id"].as_str().unwrap_or("sent").to_owned())
-}
-/// "Another idea", from the phone or the app: the one idea both show changes.
-async fn another_idea(State(app): State<App>) -> Json<Value> {
-    Json(json!({"idea": app.phone.next_idea()}))
-}
-/// A new recording: stored as 16 kHz mono whatever the phone sent, with our model's draft.
-async fn upload(State(app): State<App>, bytes: Bytes) -> Result<Json<Value>> {
-    if bytes.is_empty() {
-        return Err(fail(StatusCode::BAD_REQUEST, "The recording is empty"));
-    }
-    let pcm = tokio::task::spawn_blocking(move || crate::asr::decode(bytes.to_vec()))
-        .await
-        .map_err(broken)?
-        .map_err(|_| {
-            fail(
-                StatusCode::BAD_REQUEST,
-                "This recording's format cannot be read",
-            )
-        })?;
-    let seconds = pcm.len() as f32 / 16_000.0;
-    if seconds < 0.4 {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "Too short: nothing was recorded",
-        ));
-    }
-    if seconds > 600.0 {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "Too long: keep a take under ten minutes",
-        ));
-    }
-    let (draft, model) = if app.phone.demo {
-        let n = app.phone.takes().count().1;
-        (
-            DEMO_DRAFTS[n % DEMO_DRAFTS.len()].to_owned(),
-            json!({"name": "demo", "engine": "demo"}),
-        )
-    } else {
-        let wav = crate::asr::wav(&pcm).map_err(broken)?;
-        app.draft(wav)
-            .await
-            .map_err(|e| fail(StatusCode::BAD_GATEWAY, e.to_string()))?
-    };
-    let _guard = app.phone.store.lock().await;
-    let take = app.phone.takes().add(&pcm, &draft, model).map_err(broken)?;
-    Ok(Json(shown(&take)))
-}
-async fn review(
-    State(app): State<App>,
-    Path(n): Path<u32>,
-    Json(review): Json<freebench::Review>,
-) -> Result<Json<Value>> {
-    let _guard = app.phone.store.lock().await;
-    let take = app
-        .phone
-        .takes()
-        .review(n, review)
-        .map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(shown(&take)))
-}
-async fn remove(State(app): State<App>, Path(n): Path<u32>) -> Result<Json<Value>> {
-    let _guard = app.phone.store.lock().await;
-    app.phone
-        .takes()
-        .delete(n)
-        .map_err(|e| fail(StatusCode::NOT_FOUND, e.to_string()))?;
-    Ok(Json(json!({"deleted": n})))
-}
-async fn audio(State(app): State<App>, Path(n): Path<u32>) -> Result<Response> {
-    let bytes = tokio::fs::read(app.phone.takes().audio(n))
-        .await
-        .map_err(|_| fail(StatusCode::NOT_FOUND, "No such recording"))?;
-    Ok(([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response())
-}
-
-async fn headers(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    let h = response.headers_mut();
-    for (name, value) in [
-        ("cache-control", "no-store"),
-        ("referrer-policy", "no-referrer"),
-        ("x-content-type-options", "nosniff"),
-        ("x-robots-tag", "noindex"),
-        ("permissions-policy", "microphone=(self), camera=()"),
-        (
-            "content-security-policy",
-            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-        ),
-    ] {
-        h.insert(
-            HeaderName::from_static(name),
-            HeaderValue::from_static(value),
-        );
-    }
-    response
-}
-/// Runs for addresses that carry the code only: notes that the phone is there, and keeps the
-/// number of requests at once small.
-async fn admit(State(app): State<App>, request: Request, next: Next) -> Response {
-    let Ok(_permit) = app.permits.clone().try_acquire_owned() else {
-        return fail(StatusCode::TOO_MANY_REQUESTS, "Busy; try again").into_response();
-    };
-    app.phone.state.lock().unwrap().seen = Some(Instant::now());
-    next.run(request).await
-}
-fn file(kind: &'static str, body: &'static str) -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, kind)], body)
-}
-/// The phone page and its few requests, all under `/<code>/`. Everything else: not found.
-pub fn gateway(app: App, code: &str) -> Router {
-    const JS: &str = "text/javascript; charset=utf-8";
-    let at = |path: &str| format!("/{code}{path}");
-    let home = at("/");
-    Router::new()
-        .route(
-            &at(""),
-            get(move || async move { Redirect::permanent(&home) }),
-        )
-        .route(
-            &at("/"),
-            get(|| async { Html(include_str!("../assets/phone/index.html")) }),
-        )
-        .route(
-            &at("/app.js"),
-            get(|| async { file(JS, include_str!("../assets/phone/app.js")) }),
-        )
-        .route(
-            &at("/recorder.js"),
-            get(|| async { file(JS, include_str!("../assets/phone/recorder.js")) }),
-        )
-        .route(
-            &at("/style.css"),
-            get(|| async {
-                file(
-                    "text/css; charset=utf-8",
-                    include_str!("../assets/phone/style.css"),
-                )
-            }),
-        )
-        .route(&at("/api/state"), get(state))
-        .route(
-            &at("/api/takes"),
-            post(upload).layer(DefaultBodyLimit::max(AUDIO_LIMIT)),
-        )
-        .route(&at("/api/takes/{n}"), post(review).delete(remove))
-        .route(&at("/api/audio/{n}"), get(audio))
-        .route(&at("/api/idea"), post(another_idea))
-        .route_layer(middleware::from_fn_with_state(app.clone(), admit))
-        .layer(DefaultBodyLimit::max(256 * 1024))
-        .layer(middleware::from_fn(headers))
-        .with_state(app)
 }
 
 #[cfg(test)]

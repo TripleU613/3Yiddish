@@ -41,7 +41,7 @@ impl Engine {
         }
         let env = ort::init().with_telemetry(false).build()?;
         let session = ort::session::Session::builder(&env)?
-            .with_intra_threads(crate::asr::threads() as usize)
+            .with_intra_threads(usize::try_from(crate::asr::threads()).unwrap_or(1))
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .commit_from_file(model)
             .with_context(|| format!("Cannot load the Transcribe model {}", model.display()))?;
@@ -72,7 +72,8 @@ impl Engine {
                 ort::value::TensorRef::from_array_view(([1usize, sound.len()], &sound[..]))?;
             let outputs = session.run(ort::inputs!["sound" => input])?;
             let (shape, scores) = outputs["scores"].try_extract_tensor::<f32>()?;
-            let width = *shape.last().context("The model gave no scores")? as usize;
+            let raw_width = *shape.last().context("The model gave no scores")?;
+            let width = usize::try_from(raw_width).context("Invalid model score width")?;
             if width != self.letters.len() || width == 0 {
                 bail!("The model and its letter table do not match");
             }
@@ -141,7 +142,9 @@ impl Engine {
             order.clear();
             order.extend(MARKS..width);
             let tried = TRIED.min(order.len());
-            order.select_nth_unstable_by(tried - 1, |&a, &b| frame[b].total_cmp(&frame[a]));
+            if let Some(nth) = tried.checked_sub(1) {
+                order.select_nth_unstable_by(nth, |&a, &b| frame[b].total_cmp(&frame[a]));
+            }
             let mut next: HashMap<Vec<u32>, Reading> = HashMap::with_capacity(readings.len() * 4);
             for (text, r) in &readings {
                 let both = add(r.none, r.letter);
@@ -162,13 +165,14 @@ impl Engine {
                     if p < -12.0 {
                         continue;
                     }
+                    let token = u32::try_from(c).expect("vocabulary index fits u32");
                     // The same letter again counts as a new one only after "no letter".
-                    let from = if last == Some(c as u32) { r.none } else { both };
+                    let from = if last == Some(token) { r.none } else { both };
                     if from == never {
                         continue;
                     }
                     let mut longer = text.clone();
-                    longer.push(c as u32);
+                    longer.push(token);
                     let grown = next.entry(longer).or_insert_with(|| {
                         let mut at = r.at;
                         let broke = r.broke + check.feed(&mut at, self.letters[c].as_bytes());
@@ -185,7 +189,11 @@ impl Engine {
             let worth = |r: &Reading| add(r.none, r.letter) - self.weight * r.broke as f32;
             let mut kept: Vec<(Vec<u32>, Reading)> = next.into_iter().collect();
             if kept.len() > BEAMS {
-                kept.select_nth_unstable_by(BEAMS - 1, |a, b| worth(&b.1).total_cmp(&worth(&a.1)));
+                kept.select_nth_unstable_by(BEAMS - 1, |a, b| {
+                    worth(&b.1)
+                        .total_cmp(&worth(&a.1))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
                 kept.truncate(BEAMS);
             }
             readings = kept.into_iter().collect();
@@ -198,7 +206,7 @@ impl Engine {
                 let broke = r.broke + check.end(&mut at);
                 (add(r.none, r.letter) - self.weight * broke as f32, text)
             })
-            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
             .map(|(_, text)| {
                 text.iter()
                     .map(|&c| self.letters[c as usize].as_str())
@@ -213,9 +221,15 @@ fn normalized(pcm: &[f32]) -> Vec<f32> {
     let n = pcm.len().max(1) as f64;
     let mean = pcm.iter().map(|&s| s as f64).sum::<f64>() / n;
     let spread = (pcm.iter().map(|&s| (s as f64 - mean).powi(2)).sum::<f64>() / n).sqrt();
-    pcm.iter()
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "z-scored audio samples fit f32 precision"
+    )]
+    let out = pcm
+        .iter()
         .map(|&s| ((s as f64 - mean) / (spread + 1e-7)) as f32)
-        .collect()
+        .collect();
+    out
 }
 
 /// Cut a long recording into stretches the model can take, each cut at the quietest moment
@@ -285,6 +299,7 @@ mod old_linux {
         end: *mut *mut c_char,
         base: c_int,
     ) -> c_long {
+        // SAFETY: caller upholds C `strtol` pointer/buffer preconditions.
         unsafe { strtol(s, end, base) }
     }
     /// # Safety
@@ -295,6 +310,7 @@ mod old_linux {
         end: *mut *mut c_char,
         base: c_int,
     ) -> c_longlong {
+        // SAFETY: caller upholds C `strtoll` pointer/buffer preconditions.
         unsafe { strtoll(s, end, base) }
     }
     /// # Safety
@@ -305,6 +321,7 @@ mod old_linux {
         end: *mut *mut c_char,
         base: c_int,
     ) -> c_ulonglong {
+        // SAFETY: caller upholds C `strtoull` pointer/buffer preconditions.
         unsafe { strtoull(s, end, base) }
     }
 }

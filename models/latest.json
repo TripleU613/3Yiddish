@@ -1,11 +1,12 @@
 {
- "version": "2026.11.18",
+ "version": "2026.12.11-frontier-v2",
  "files": [
   {
    "role": "transcribe",
-   "name": "transcribe-2026.11.18.bin",
-   "size": 574041195,
-   "sha256": "bc84a3db13deba10b3d677779a208f7aaa16b058b38edd858e3286b1cc68aedb"
+   "name": "yiddish-frontier-7b-v2-hybrid-q5-k.gguf",
+   "size": 5914949184,
+   "sha256": "a60b6fd2d34f352d0b8f1d4fd5d64e342e698b2918bd0b8ef155bcac0f120287",
+   "url": "https://huggingface.co/TripleU613/3Yiddish-Frontier-7B/resolve/main/yiddish-frontier-7b-v2-hybrid-q5-k.gguf"
   },
   {
    "role": "vad",
@@ -14,16 +15,13 @@
    "sha256": "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"
   }
  ],
- "min_app_version": "0.5.0",
+ "min_app_version": "0.7.0",
  "scores": {
-  "wrong_words_per_100": 11.9,
-  "benchmark_score": 60.3
+  "wrong_words_per_100": 8.3,
+  "benchmark_score": 66.1
  },
  "plain_text": true,
- "loop_guard": true,
- "label": "Whisper",
- "also": [
-  "omni.json"
- ],
- "format": "ggml-q5_0"
+ "engine": "frontier",
+ "label": "Frontier 7B",
+ "format": "gguf-hybrid-q5_k"
 }
