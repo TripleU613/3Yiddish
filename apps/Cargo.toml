@@ -64,3 +64,8 @@ slint = { version = "=1.19.1", default-features = false, features = ["unstable-w
 [target.'cfg(target_os="macos")'.dependencies]
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 block2 = "0.6.2"
+
+# Keep the UI small without changing the compute profile of the separate CLI.
+[profile.release]
+opt-level = "s"
+strip = "symbols"

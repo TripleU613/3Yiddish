@@ -28,13 +28,14 @@ a transcript or subtitles.
 ### Desktop and Android
 
 The native app is in private testing. For a desktop development build, follow
-[the source setup](docs/client-ci.md), then build the app and matching CLI together.
+[the source setup](docs/client-ci.md), then build the Hosted app.
 
 ```sh
 python3 apps/build_desktop.py
 ```
 
-The script prints the output location. Keep the companion beside the app.
+The script prints the output location. Add `--with-engine` for offline processing or `--debug` for faster development builds. The default desktop package skips the local CLI and model weights.
+
 On Android, install the main APK for Hosted. On-device inference and local CLI tools require the separate 3Yiddish Local Engine APK for the same version. Download models only when you need them.
 
 For Android development, see the [APK build and device checks](docs/client-parity.md#build-locally).
