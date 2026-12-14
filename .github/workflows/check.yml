@@ -53,7 +53,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: workers/translation/target
           key: native-translation-${{ runner.os }}-${{ hashFiles('workers/translation/Cargo.lock') }}
@@ -75,7 +75,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev cmake clang
       - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -133,7 +133,7 @@ jobs:
           glslc --version
       - if: runner.os == 'Windows'
         id: vulkan-sdk
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: C:\VulkanSDK
           key: vulkan-sdk-windows-${{ env.VULKAN_SDK_VERSION }}
@@ -158,7 +158,7 @@ jobs:
           "CARGO_TARGET_DIR=C:\t" >> $env:GITHUB_ENV
           "$sdk\Bin" >> $env:GITHUB_PATH
       - run: rustup toolchain install 1.98.0 --profile minimal --component clippy
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
