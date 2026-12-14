@@ -23,21 +23,34 @@ def run(*args):
     return subprocess.check_output(args, text=True)
 
 
-def inspect(apk, tag, code):
-    badging = run(TOOLS / "aapt", "dump", "badging", apk)
-    expected = f"package: name='org.tripleu.yiddish' versionCode='{code}' versionName='{tag[5:]}'"
-    if not badging.startswith(expected) or "application-debuggable" in badging:
-        raise SystemExit("Refusing mismatched or debuggable APK")
+def check_contents(apk, engine, abis=("arm64-v8a", "x86_64")):
+    libraries = ("lib3yiddish_cli.so", "libc++_shared.so") if engine else ("libyiddish.so",)
+    expected = {f"lib/{abi}/{lib}" for abi in abis for lib in libraries}
     with ZipFile(apk) as package:
-        if len(set(package.namelist())) != len(package.namelist()) or package.testzip():
+        names = set(package.namelist())
+        if len(names) != len(package.namelist()) or package.testzip():
             raise SystemExit("Duplicate or corrupt APK entries")
-        required = {"classes.dex", "AndroidManifest.xml"}
-        for abi in ("arm64-v8a", "x86_64"):
-            for lib in ("libyiddish.so", "lib3yiddish_cli.so", "libc++_shared.so"):
-                required.add(f"lib/{abi}/{lib}")
-        for name in sorted(required):
+        if {name for name in names if name.startswith("lib/")} != expected:
+            raise SystemExit("Unexpected native payload in " + str(apk))
+        if any(name.lower().endswith((".gguf", ".3ylx", ".onnx")) for name in names):
+            raise SystemExit("Models must be installed separately")
+        if engine and any(name.endswith(".dex") for name in names):
+            raise SystemExit("Unexpected application code in the engine APK")
+        expected.add("AndroidManifest.xml")
+        if not engine:
+            expected.add("classes.dex")
+        for name in sorted(expected):
             if not package.getinfo(name).file_size:
                 raise SystemExit(f"Empty APK entry: {name}")
+
+
+def inspect(apk, tag, code, engine):
+    badging = run(TOOLS / "aapt", "dump", "badging", apk)
+    app_id = "org.tripleu.yiddish.engine" if engine else "org.tripleu.yiddish"
+    expected = f"package: name='{app_id}' versionCode='{code}' versionName='{tag[5:]}'"
+    if not badging.startswith(expected) or "application-debuggable" in badging:
+        raise SystemExit("Refusing mismatched or debuggable APK")
+    check_contents(apk, engine)
     run(TOOLS / "zipalign", "-c", "-P", "16", "4", apk)
 
 
@@ -56,6 +69,7 @@ def signer(apk):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
+    parser.add_argument("--engine", action="store_true", help="Sign the optional Local Engine APK")
     parser.add_argument("--keystore", type=Path)
     parser.add_argument("--alias")
     parser.add_argument(
@@ -68,13 +82,13 @@ def main():
     args = parser.parse_args()
     code = check(args.tag)
     folder = BUILD / args.tag
-    source = folder / "unsigned.apk"
+    source = folder / ("engine-unsigned.apk" if args.engine else "unsigned.apk")
     if not source.is_file():
         parser.error("Build the unsigned APK for this tag first")
     if args.rehearse:
         if args.keystore or args.alias or args.certificate_sha256 or args.password_file:
             parser.error("Rehearsal cannot use release credentials")
-        dest = folder / "rehearsal-only.apk"
+        dest = folder / ("engine-rehearsal-only.apk" if args.engine else "rehearsal-only.apk")
     else:
         if not args.keystore or not args.alias or not args.certificate_sha256:
             parser.error("Provide an external keystore, alias and certificate SHA-256")
@@ -86,14 +100,14 @@ def main():
         expected = args.certificate_sha256.lower().replace(":", "")
         if not re.fullmatch("[a-f0-9]{64}", expected):
             parser.error("Expected a SHA-256 certificate fingerprint")
-        dest = folder / ASSET
+        dest = folder / ("3yiddish-engine-android.apk" if args.engine else ASSET)
         if dest.exists():
             parser.error("A signed artifact already exists for this version")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         work = Path(tmp)
         candidate = work / "candidate.apk"
         shutil.copyfile(source, candidate)
-        inspect(candidate, args.tag, code)
+        inspect(candidate, args.tag, code, args.engine)
         root = APPS.parent
         with ZipFile(candidate, "a") as package:
             for path in [
@@ -137,7 +151,7 @@ def main():
                 signing += ["--ks-pass", f"file:{args.password_file}"]
         signed = work / "signed.apk"
         subprocess.run([*signing, "--out", signed, aligned], check=True)
-        inspect(signed, args.tag, code)
+        inspect(signed, args.tag, code, args.engine)
         actual = signer(signed)
         if not args.rehearse and actual != expected:
             raise SystemExit("Release signer differs from the approved certificate")

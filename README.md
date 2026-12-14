@@ -35,6 +35,8 @@ python3 apps/build_desktop.py
 ```
 
 The script prints the output location. Keep the companion beside the app.
+On Android, install the main APK for Hosted. On-device inference and local CLI tools require the separate 3Yiddish Local Engine APK for the same version. Download models only when you need them.
+
 For Android development, see the [APK build and device checks](docs/client-parity.md#build-locally).
 Public AppImage, MSI, PKG and APK links appear on the site only for approved packages.
 Frontier v3 — MameLoshn weights are private.

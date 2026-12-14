@@ -193,6 +193,14 @@ adb -s "$ANDROID_SERIAL" install -r android/build/3Yiddish-debug.apk
 adb -s "$ANDROID_SERIAL" shell am start -W org.tripleu.yiddish/.MainActivity
 ```
 
+Hosted transcription, Live and Dictate require only the main APK. Local processing on an already running loopback server also works without the engine APK. The optional **3Yiddish Local Engine** contains the CLI and its C++ runtime. Install the matching build from the same signer, then open Service → On-device AI → Check again. Choose a model separately. The engine has no launcher, microphone permission or independent service. Uninstall it from Android Settings without removing the main app. Models and sessions remain in the main app's storage.
+
+```sh
+# From apps/, only for local tools and on-device inference
+./android/build.sh --engine
+adb -s "$ANDROID_SERIAL" install -r android/build/3Yiddish-Engine-debug.apk
+```
+
 The script builds a local debug APK, verifies its signature and keeps its test signing key under the ignored build directory. Never distribute that key or ship a debug build. For the headless MCP render loop see [AGENTS.md](../AGENTS.md).
 
 
@@ -238,11 +246,11 @@ Closing the dialog hides the code and keeps the phone page active. Use the phone
 
 Settings → App updates offers manual checks and an optional auto-download. When enabled, the app checks after launch and daily while open, unless a verified package is already waiting. Closing the app discards the temporary package. Turning the setting off cancels background work. The standalone CLI checks on demand. Both clients read the first 100 public releases in the [GitHub releases API](https://docs.github.com/en/rest/releases/releases#list-releases). They select the highest stable `app-vMAJOR.MINOR.PATCH` with an uploaded package for this device. The app, shared client crate and Android version name must match. The standalone CLI has its own version. Keep the standalone CLI release as GitHub's latest release because the CLI updater uses that redirect.
 
-Package names for approved builds follow these patterns. Each must include its matching CLI companion.
+Package names for approved builds follow these patterns. Desktop packages include the CLI companion. Android supplies it as an optional, separately installed APK.
 
 | OS | Package |
 | --- | --- |
-| Android | `3yiddish-app-android.apk` for arm64 and x86_64 |
+| Android | `3yiddish-app-android.apk` for arm64 and x86_64, optional `3yiddish-engine-android.apk` |
 | Linux | `3yiddish-app-linux-ARCH.AppImage` |
 | macOS | `3yiddish-app-macos-ARCH.pkg` |
 | Windows | `3yiddish-app-windows-ARCH.msi` |

@@ -6,7 +6,7 @@ lane and exits unsuccessfully if any lane fails. Run one lane to iterate faster.
 | Command | What it verifies |
 | --- | --- |
 | `./ci/client desktop` | CLI inventory, locked Slint build, app and client tests with optional FFmpeg and Worker integration tests when the local Worker fixture is present |
-| `./ci/client android` | Debug APK build and signature verification, ZIP integrity, manifest, dex and native libraries including the CLI for arm64-v8a and x86_64 |
+| `./ci/client android` | Debug APK build and signature verification, ZIP integrity, manifest, dex and native libraries separately for the main app and optional engine on arm64-v8a and x86_64 |
 | `./ci/client audit` | RustSec checks for both the CLI and Slint lockfiles. Review warnings separately. |
 
 Use Rust 1.98.0 with rustup. Set `CARGO_BUILD_JOBS` to override the local default
@@ -64,10 +64,11 @@ currently under review.
 tag=app-v0.1.0
 python3 apps/android/version.py "$tag"
 bash apps/android/build.sh --release "$tag"
+bash apps/android/build.sh --engine --release "$tag"
 python3 apps/android/sign.py "$tag" --rehearse
 ```
 
-The build creates `apps/android/build/$tag/unsigned.apk` for ARM64 and x86-64.
+The two builds create `unsigned.apk` and `engine-unsigned.apk` in `apps/android/build/$tag/`. Both support ARM64 and x86-64. Use the same version and signing identity for both. The app updater only updates the main package. Offline users install the matching engine APK separately after an app version change.
 Rehearsal signs a separate `rehearsal-only.apk` with a disposable identity
 and checks its signature, package ID, version, debug flag, alignment and
 archive contents. Install this only in a fresh disposable emulator. Each
@@ -86,7 +87,9 @@ Git, CI or logs.
 ```bash
 python3 apps/android/sign.py "$tag" --keystore "$KEYSTORE_PATH" \
   --alias "$SIGNING_ALIAS" --certificate-sha256 "$CERTIFICATE_SHA256"
-(cd "apps/android/build/$tag" && sha256sum -c 3yiddish-app-android.apk.sha256)
+python3 apps/android/sign.py "$tag" --engine --keystore "$KEYSTORE_PATH" \
+  --alias "$SIGNING_ALIAS" --certificate-sha256 "$CERTIFICATE_SHA256"
+(cd "apps/android/build/$tag" && sha256sum -c 3yiddish-{app,engine}-android.apk.sha256)
 ```
 
 Before publication, run `python3 apps/check_parity.py --strict`, review the

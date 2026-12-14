@@ -7,6 +7,15 @@ export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/30.0.16248370}"
 export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
 export PATH="$ANDROID_HOME/build-tools/35.0.0:$HOME/.cargo/bin:$PATH"
 profile=debug
+engine=false
+name=3Yiddish
+unsigned=unsigned.apk
+if [[ ${1:-} == --engine ]]; then
+    engine=true
+    name=3Yiddish-Engine
+    unsigned=engine-unsigned.apk
+    shift
+fi
 cargo_args=()
 link_args=(--debug-mode)
 if [[ ${1:-} == --release ]]; then
@@ -35,7 +44,11 @@ for abi do
         x86_64) triple=x86_64-linux-android ;;
         *) echo "Unsupported ABI $abi" >&2; exit 1 ;;
     esac
-    cargo ndk --platform 28 -t "$abi" -o "$work/lib" build --locked "${cargo_args[@]}" --lib
+    if ! "$engine"; then
+        cargo ndk --platform 28 -t "$abi" -o "$work/lib" build --locked "${cargo_args[@]}" --lib
+        continue
+    fi
+    mkdir -p "$work/lib/$abi"
     # Build the same CLI as a separate process so its model work cannot block Slint.
     (
         export CARGO_TARGET_DIR="$PWD/target/companion"
@@ -47,29 +60,53 @@ for abi do
         cp "$CARGO_TARGET_DIR/$triple/$profile/3yiddish" "$work/lib/$abi/lib3yiddish_cli.so"
         runtime=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path "*/sysroot/usr/lib/$triple/libc++_shared.so" -print -quit)
         cp "$runtime" "$work/lib/$abi/libc++_shared.so"
+        strip=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-strip -print -quit)
+        "$strip" --strip-unneeded "$work/lib/$abi/"*.so
     )
 done
+if "$engine"; then
+    # Data-only package: Android extracts the native companion, no Activity or permissions.
+    python3 - "$work/AndroidManifest.xml" <<'PYXML'
+import sys
+from xml.etree import ElementTree as ET
+ns = "http://schemas.android.com/apk/res/android"
+ET.register_namespace("android", ns)
+a = "{" + ns + "}"
+base = ET.parse("android/AndroidManifest.xml").getroot()
+manifest = ET.Element("manifest", dict(base.attrib))
+manifest.set("package", base.get("package") + ".engine")
+manifest.append(base.find("uses-sdk"))
+ET.SubElement(manifest, "application", {
+    a+"label": "3Yiddish Local Engine", a+"hasCode": "false",
+    a+"allowBackup": "false", a+"extractNativeLibs": "true"
+})
+ET.ElementTree(manifest).write(sys.argv[1], encoding="utf-8")
+PYXML
+    aapt2 link "${link_args[@]}" -I "$ANDROID_JAR" --manifest "$work/AndroidManifest.xml" -o "$work/app.apk"
+else
 python3 android/slint_ime.py "$triple" "$work/SlintAndroidJavaHelper.java"
 javac --release 11 -classpath "$ANDROID_JAR" -d "$work/classes" android/MainActivity.java "$work/SlintAndroidJavaHelper.java"
 d8 --min-api 28 --lib "$ANDROID_JAR" --output "$work" "$work/classes/org/tripleu/yiddish/MainActivity.class" "$work/classes/dev/slint/android/"*.class
 aapt2 compile --dir android/res -o "$work/res.zip"
 aapt2 link "${link_args[@]}" -I "$ANDROID_JAR" --manifest android/AndroidManifest.xml -o "$work/app.apk" "$work/res.zip"
+fi
 cd "$work"
-zip -q app.apk classes.dex lib/*/*.so
+if ! "$engine"; then zip -q app.apk classes.dex; fi
+zip -q app.apk lib/*/*.so
 zipalign -P 16 4 app.apk aligned.apk
 if [[ $profile == release ]]; then
     zipalign -c -P 16 4 aligned.apk
     mkdir -p "$out/$tag"
-    mv aligned.apk "$out/$tag/unsigned.apk"
-    echo "$out/$tag/unsigned.apk"
+    mv aligned.apk "$out/$tag/$unsigned"
+    echo "$out/$tag/$unsigned"
     exit 0
 fi
 # Public debug key password, generated only for this ignored build directory.
 if [ ! -f "$out/debug.jks" ]; then
     keytool -genkeypair -keystore "$out/debug.jks" -alias debug -keyalg RSA -validity 3650 -dname CN=Debug -storepass android -keypass android
 fi
-apksigner sign --ks "$out/debug.jks" --ks-pass pass:android --out 3Yiddish-debug.apk aligned.apk
-apksigner verify 3Yiddish-debug.apk
-mv -f 3Yiddish-debug.apk.idsig "$out/"
-mv -f 3Yiddish-debug.apk "$out/"
-echo "$out/3Yiddish-debug.apk"
+apksigner sign --ks "$out/debug.jks" --ks-pass pass:android --out ${name}-debug.apk aligned.apk
+apksigner verify ${name}-debug.apk
+mv -f ${name}-debug.apk.idsig "$out/"
+mv -f ${name}-debug.apk "$out/"
+echo "$out/${name}-debug.apk"
