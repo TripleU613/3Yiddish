@@ -129,7 +129,7 @@ impl std::fmt::Display for UnconfirmedUpload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "ZIP uploaded. Review is unconfirmed for {}. Keep this ID and check with Usher before uploading again.",
+            "ZIP uploaded. Review is unconfirmed for {}. Keep this ID and check with support before uploading again.",
             self.submission_id
         )
     }

@@ -137,9 +137,13 @@ impl State {
                     "Local engine",
                     "Models",
                     "Sharing",
+                    #[cfg(not(target_os = "android"))]
                     "Owner playground",
+                    #[cfg(not(target_os = "android"))]
                     "Offline benchmark",
+                    #[cfg(not(target_os = "android"))]
                     "Chat evaluation",
+                    #[cfg(not(target_os = "android"))]
                     "Score transcripts",
                     "Diagnostics",
                 ],
@@ -155,9 +159,11 @@ impl State {
                     "Switch model",
                     "Install GGUF",
                     "Download model",
+                    #[cfg(not(target_os = "android"))]
                     "Download chat",
                     "Roll back",
                     "Remove model",
+                    #[cfg(not(target_os = "android"))]
                     "Quantize GGUF",
                 ],
             ),
@@ -211,13 +217,20 @@ impl State {
                 &["Download and activate", "Close"],
             ),
             "Download and activate" => self.pull_model(u)?,
-            "Download chat" => panel(
-                u,
-                c,
-                "Download the public chat model and local helper programs? This can use several gigabytes.",
-                "",
-                &["Download chat files", "Close"],
-            ),
+            "Download chat" => {
+                if !super::CHAT_AVAILABLE {
+                    u.info("Local chat is only available on desktop.".into());
+                    super::close(u);
+                    return Ok(());
+                }
+                panel(
+                    u,
+                    c,
+                    "Download the public chat model and local helper programs? This can use several gigabytes.",
+                    "",
+                    &["Download chat files", "Close"],
+                );
+            }
             "Download chat files" => self.tool(u, &["model", "chat"])?,
             "Install GGUF" => {
                 self.install = Install::default();

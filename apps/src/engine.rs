@@ -28,23 +28,41 @@ impl State {
                 "On-device AI",
                 "Running on this device. Closing the app stops speech recognition.",
                 "",
-                &["Diagnostics", "Compute settings", "Stop engine"],
+                &[
+                    "Diagnostics",
+                    #[cfg(not(target_os = "android"))]
+                    "Compute settings",
+                    "Stop engine",
+                ],
             );
         } else if companion().is_ok() {
             panel(
                 u,
                 "On-device AI",
-                "Run speech recognition on this device or connect to a service on port 8793.",
+                if cfg!(target_os = "android") {
+                    "Run speech recognition directly on this device."
+                } else {
+                    "Run speech recognition on this device or connect to a running local service."
+                },
                 "",
-                &["Start engine", "Use running service", "Compute settings"],
+                &[
+                    "Start engine",
+                    "Use running service",
+                    #[cfg(not(target_os = "android"))]
+                    "Compute settings",
+                ],
             );
         } else {
             panel(
                 u,
                 "On-device AI",
-                "Connect to a local service on port 8793. Hosted works without the local engine.",
+                "Connect to a running local service. Hosted works without on-device AI.",
                 "",
-                &["Use running service", "Compute settings"],
+                &[
+                    "Use running service",
+                    #[cfg(not(target_os = "android"))]
+                    "Compute settings",
+                ],
             );
         }
     }

@@ -78,7 +78,6 @@ impl Balance {
             u.set_username("".into());
             u.set_model_sharing(false);
         }
-        u.set_short_balance(amount.map(short_credits).unwrap_or_default().into());
         u.set_balance(amount.map(three_yiddish_client::ledger::format_credits).unwrap_or_default().into());
         u.set_credit_status(if amount.is_some() { "" } else { "Sign in" }.into());
     }
@@ -170,25 +169,6 @@ impl State {
     }
 }
 
-// Truncate the fractional digit so a compact balance never promises extra credit.
-fn short_credits(amount: i64) -> String {
-    let value = amount.unsigned_abs();
-    let group = (value.max(1).ilog10() / 3) as usize;
-    if group == 0 {
-        return amount.to_string();
-    }
-    let scale = 1000_u64.pow(group as u32);
-    let whole = value / scale;
-    let tenth = value % scale / (scale / 10);
-    let suffix = ["", "K", "M", "B", "T", "Qa", "Qi"][group];
-    let sign = if amount < 0 { "-" } else { "" };
-    if tenth == 0 || whole >= 100 {
-        format!("{sign}{whole}{suffix}")
-    } else {
-        format!("{sign}{whole}.{tenth}{suffix}")
-    }
-}
-
 #[cfg(test)]
 pub(super) fn check_dialog_reads(state: &mut State, u: &AppWindow) -> Result<()> {
     // Dropping the background read cancels its future even when no reply arrives.
@@ -229,16 +209,10 @@ pub(super) fn check_dialog_reads(state: &mut State, u: &AppWindow) -> Result<()>
         assert!(!u.get_busy() && u.get_activity().is_empty());
         assert_eq!(u.get_draft(), "unsent");
         assert_eq!(u.get_balance(), if cancel { "100" } else { "250" });
-        assert_eq!(u.get_panel(), if cancel { "" } else { "JTech Forums" });
+        assert_eq!(u.get_panel(), "");
+        assert_eq!(u.get_flyout(), if cancel { "" } else { "Account" });
+        u.set_flyout("".into());
     }
     close(u);
     Ok(())
-}
-
-#[test]
-fn compact_credits_stay_within_the_badge() {
-    assert_eq!(short_credits(999_999), "999K");
-    assert_eq!(short_credits(1_299_999_999), "1.2B");
-    assert_eq!(short_credits(-10_000_000), "-10M");
-    assert_eq!(short_credits(i64::MIN), "-9.2Qi");
 }

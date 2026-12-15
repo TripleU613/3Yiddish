@@ -53,6 +53,8 @@ type File = (String, Vec<u8>);
 enum ContributionDraft {
     Correction(String),
     Note(String),
+    Link(String),
+    Dispute(String),
 }
 
 impl ContributionDraft {
@@ -63,6 +65,8 @@ impl ContributionDraft {
                 panel(u, "Submit for review", "", "Optional note", &["Choose ZIP"]);
                 u.set_answer(note.into());
             }
+            ContributionDraft::Link(raw) => link_form(u, &raw),
+            ContributionDraft::Dispute(raw) => dispute_form(u, &raw),
         }
     }
 }
@@ -340,6 +344,7 @@ fn panel(u: &AppWindow, title: &str, detail: &str, prompt: &str, actions: &[&str
     u.set_detail(detail.into());
     u.set_prompt(prompt.into());
     u.set_answer("".into());
+    u.set_answer_error("".into());
     u.set_actions(ModelRc::new(VecModel::from(
         actions
             .iter()
@@ -428,7 +433,7 @@ fn review_archive(u: &AppWindow, archive: &client::Archive) {
         u,
         "Submit for review",
         &format!(
-            "{} · {:.2} MiB\nSend to Usher for review. Rewards depend on approval.",
+            "{} · {:.2} MiB\nSend to 3Yiddish for review. Rewards depend on approval.",
             archive.name(),
             archive.bytes() as f64 / 1048576.
         ),
@@ -439,6 +444,26 @@ fn review_archive(u: &AppWindow, archive: &client::Archive) {
 fn review_clip(u: &AppWindow, text: &str) {
     panel(u, "Review clip", "", "Transcript", &["Submit correction"]);
     u.set_answer(text.into());
+}
+fn link_form(u: &AppWindow, raw: &str) {
+    panel(
+        u,
+        "Submit link",
+        "Paste a public https:// media URL on line 1, and an optional note after a space or new line.",
+        "https://…",
+        &["Send link", "Contribute"],
+    );
+    u.set_answer(raw.into());
+}
+fn dispute_form(u: &AppWindow, raw: &str) {
+    panel(
+        u,
+        "Dispute submission",
+        "Enter the rejected submission ID followed by a brief reason.",
+        "sub_… reason",
+        &["Send dispute", "My submissions"],
+    );
+    u.set_answer(raw.into());
 }
 fn close(u: &AppWindow) {
     panel(u, "", "", "", &[])
@@ -474,7 +499,7 @@ fn unconfirmed_upload(u: &AppWindow, upload: &client::UnconfirmedUpload) {
     panel(
         u,
         "ZIP uploaded",
-        "Review is unconfirmed. Save this ID and check with Usher before uploading again.",
+        "Review is unconfirmed. Save this ID and check with support before uploading again.",
         "",
         &["Copy submission ID"],
     );
@@ -482,13 +507,7 @@ fn unconfirmed_upload(u: &AppWindow, upload: &client::UnconfirmedUpload) {
 }
 
 fn job_form(u: &AppWindow, id: &str, detail: &str) {
-    panel(
-        u,
-        "Hosted job",
-        detail,
-        "Job ID",
-        &["Check status", "Refresh balance", "Close"],
-    );
+    panel(u, "Hosted job", detail, "Job ID", &["Check status"]);
     u.set_answer(id.into());
 }
 
@@ -505,10 +524,10 @@ fn show_job(u: &AppWindow, result: &serde_json::Value) -> Result<()> {
                 "Hosted job",
                 "Completed. No text was returned. Private Note results may be unavailable after delivery.",
                 "",
-                &["Credit history", "Close"],
+                &["Credit history"],
             );
         } else {
-            panel(u, "Hosted job", "Completed", "", &["Copy result", "Close"]);
+            panel(u, "Hosted job", "Completed", "", &["Copy result"]);
             u.set_results(text.into());
         }
     }
@@ -533,12 +552,10 @@ fn paid_issue(u: &AppWindow, issue: &client::PaidIssue, file: Option<String>) ->
         SignIn | Unconfirmed { sign_in: true, .. } => {
             ("JTech Forums", &["Log in with JTech Forums"])
         }
-        AudioLimit(_) => ("Daily audio limit", &["Service", "Credit history", "Close"]),
-        Unavailable | Paused | Capacity | RateLimited | Offline { .. } => {
-            ("Hosted", &["Service", "Close"])
-        }
-        Credits => ("Credits", &["Contribute", "Refresh balance", "Close"]),
-        Unconfirmed { .. } => ("Hosted", &["Refresh balance", "Close"]),
+        AudioLimit(_) => ("Daily audio limit", &["Service", "Credit history"]),
+        Unavailable | Paused | Capacity | RateLimited | Offline { .. } => ("Hosted", &["Service"]),
+        Credits => ("Credits", &["Contribute", "Refresh balance"]),
+        Unconfirmed { .. } => ("Hosted", &["Refresh balance"]),
     };
     let prefix = file
         .map(|name| format!("Batch stopped · {name}\n"))
@@ -605,6 +622,8 @@ impl State {
                 let draft = match u.get_panel().as_str() {
                     "Review clip" => ContributionDraft::Correction(visible_answer(u).to_string()),
                     "Submit for review" => ContributionDraft::Note(visible_answer(u).to_string()),
+                    "Submit link" => ContributionDraft::Link(visible_answer(u).to_string()),
+                    "Dispute submission" => ContributionDraft::Dispute(visible_answer(u).to_string()),
                     _ => return Err(error),
                 };
                 self.contribution_login(u, draft);
@@ -948,11 +967,13 @@ impl State {
                     "JTech Forums" => {
                         Some(&["Refresh balance", "Log in with JTech Forums", "Log out"])
                     }
-                    "Credits" | "Credit history" => Some(&["Credit history", "Account"]),
-                    "Devices" => Some(&["Devices", "Account"]),
-                    "Notifications" => Some(&["Notifications", "Account"]),
+                    "Credits" | "Credit history" => Some(&["Credit history"]),
+                    "Devices" => Some(&["Devices"]),
+                    "Notifications" => Some(&["Notifications"]),
                     "My submissions" => Some(&["My submissions", "Contribute"]),
-                    "Local model" => Some(&["Local model", "Account"]),
+                    "Local model" => Some(&["Local model"]),
+                    "Hosted privacy" => Some(&["Hosted privacy"]),
+                    "Diagnostics" => Some(&["Diagnostics"]),
                     "Review clip" => Some(&["Correct a clip", "Contribute"]),
                     _ => None,
                 };
@@ -1053,7 +1074,7 @@ impl State {
                 u.set_results(serde_json::to_string_pretty(&result)?.into());
             }
             Update::Report(result) => {
-                panel(u, "Local tools", "", "", &["Local tools", "Close"]);
+                panel(u, "Local tools", "", "", &["Local tools"]);
                 u.set_results(
                     result
                         .replace(
@@ -1142,7 +1163,11 @@ impl State {
                     "Diagnostics",
                     &summary,
                     "",
-                    &["Chat settings", "Full report", "Close"],
+                    &[
+                        #[cfg(not(target_os = "android"))]
+                        "Chat settings",
+                        "Full report",
+                    ],
                 );
             }
             Update::Chat(chat, value, input, spoken) => {
@@ -1165,11 +1190,11 @@ impl State {
                     "Character accuracy",
                     &format!("{percent:.1}% · Mean accuracy across reference clips"),
                     "",
-                    &["Score transcripts", "Close"],
+                    &["Score transcripts"],
                 );
             }
             Update::Knowledge(results) => {
-                panel(u, "Knowledge", "", "", &["Search again", "Close"]);
+                panel(u, "Knowledge", "", "", &["Search again"]);
                 u.set_results(results.into());
             }
             Update::Speech(wav) => {
@@ -1247,7 +1272,6 @@ impl State {
                             "Model sharing · Off"
                         },
                         "Clear hosted data",
-                        "Account",
                     ],
                 );
             }
@@ -1257,23 +1281,8 @@ impl State {
                     u.set_model_sharing(p.consent_model_sharing);
                 }
                 self.balance.show(u, Some(n));
-                panel(
-                    u,
-                    "JTech Forums",
-                    &format!("@{user}"),
-                    "",
-                    &[
-                        "Refresh balance",
-                        "Credit history",
-                        "Notifications",
-                        "Hosted job",
-                        "Contribute",
-                        "Local model",
-                        "Hosted privacy",
-                        "Devices",
-                        "Log out",
-                    ],
-                )
+                close(u);
+                u.set_flyout("Account".into());
             }
             Update::Notifications(inbox) => {
                 let title = if inbox.unread_count > 0 {
@@ -1283,22 +1292,16 @@ impl State {
                 };
                 let body = client::format_notifications(&inbox);
                 let actions: &[&str] = if inbox.unread_count > 0 {
-                    &["Mark all read", "Account"]
+                    &["Mark all read"]
                 } else {
-                    &["Account"]
+                    &[]
                 };
                 panel(u, &title, "", "", actions);
                 u.set_results(body.into());
             }
             Update::NotificationsCleared => {
                 u.info("All notifications marked read".into());
-                panel(
-                    u,
-                    "Notifications",
-                    "All caught up.",
-                    "",
-                    &["Account", "Close"],
-                );
+                panel(u, "Notifications", "All caught up.", "", &[]);
             }
             Update::Submissions(items) => {
                 let can_dispute = items
@@ -1325,9 +1328,9 @@ impl State {
                     &detail,
                     "",
                     if engine::companion().is_ok() {
-                        &["Download and activate", "Account"]
+                        &["Download and activate"]
                     } else {
-                        &["Account"]
+                        &[]
                     },
                 );
             }
@@ -1354,7 +1357,7 @@ impl State {
                     "Credits",
                     &format!("@{user}\nCredit history is unavailable right now."),
                     "",
-                    &["Refresh balance", "Account"],
+                    &["Refresh balance"],
                 );
             }
             Update::Ledger(client::ledger::History::Available(ledger)) => {
@@ -1371,7 +1374,7 @@ impl State {
                         ledger.jtech_username, ledger.daily_audio_limit_min
                     ),
                     "",
-                    &["Account"],
+                    &[],
                 );
                 let rows = ledger
                     .entries
@@ -1446,13 +1449,7 @@ impl State {
                     }
                     _ => format!("Submission status · {s}"),
                 };
-                panel(
-                    u,
-                    "Contribution",
-                    &detail,
-                    "",
-                    &["Refresh balance", "Close"],
-                );
+                panel(u, "Contribution", &detail, "", &["My submissions"]);
             }
             Update::Reply(input, out, audio, operation) => {
                 self.clear_pending(u);
@@ -2095,6 +2092,15 @@ impl State {
             "Search" | "Create WAV" => {
                 let input = visible_answer(u).to_string();
                 let speak = c == "Create WAV";
+                ensure!(
+                    !input.trim().is_empty(),
+                    if speak {
+                        "Enter text to speak."
+                    } else {
+                        "Enter a word or name to search."
+                    }
+                );
+                u.set_answer_error("".into());
                 let service = self.local.clone();
                 self.job(u, async move {
                     if speak {
@@ -2163,7 +2169,7 @@ impl State {
                 c,
                 "Messages, drafts and live captions",
                 "",
-                &["System font", "Cousine", "Font license", "Close"],
+                &["System font", "Cousine", "Font license"],
             ),
             "System font" | "Cousine" => {
                 let enabled = client::font::cousine(&history::data_dir()?, Some(c == "Cousine"))?;
@@ -2171,7 +2177,7 @@ impl State {
                 self.command(u, "Reading font")?;
             }
             "Font license" => {
-                panel(u, "Cousine", "", "", &["Reading font", "Close"]);
+                panel(u, "Cousine", "", "", &["Reading font"]);
                 u.set_results(include_str!("../ui/fonts/OFL.txt").into());
             }
             "Toggle wallpaper" => {
@@ -2181,13 +2187,14 @@ impl State {
             }
             "Mode" => panel(u, c, "", "", palette::MODES),
             "Full report" => {
-                panel(u, "Full report", "", "", &["Diagnostics", "Close"]);
+                panel(u, "Full report", "", "", &["Diagnostics"]);
                 u.set_results(self.diagnostics.as_str().into());
             }
             "Diagnostics" | "Use running service" => {
                 let select_local = c == "Use running service";
                 let local = self.local.clone();
-                self.job(u, async move {
+                panel(u, "Diagnostics", "", "", &[]);
+                self.named_job(u, "Running diagnostics", async move {
                     Ok(Update::Diagnostics(local.status().await?, select_local))
                 });
             }
@@ -2195,6 +2202,11 @@ impl State {
             "Start engine" => self.start(u, false)?,
             "Stop engine" => self.stop(u)?,
             "Chat settings" => {
+                if !CHAT_AVAILABLE {
+                    u.info("Local chat is only available on desktop.".into());
+                    close(u);
+                    return Ok(());
+                }
                 let mut actions = vec!["Apply model", "Diagnostics", "Clear chat context"];
                 if self.current().last_chat.is_some() {
                     actions.push("Last reply JSON");
@@ -2222,7 +2234,7 @@ impl State {
             }
             "Last reply JSON" => {
                 let value = self.current().last_chat.as_ref().context("No chat reply")?;
-                panel(u, "Last reply JSON", "", "", &["Close"]);
+                panel(u, "Last reply JSON", "", "", &[]);
                 u.set_results(serde_json::to_string_pretty(value)?.into());
             }
             "Local chat" => {
@@ -2293,7 +2305,7 @@ impl State {
             "Turn off and delete" if u.get_panel() == "Clear data?" => {
                 let h = hosted()?;
                 self.balance.invalidate();
-                self.job(u, async move {
+                self.named_job(u, "Clearing hosted data", async move {
                     Ok(Update::Privacy(h.delete_telemetry().await?))
                 });
             }
@@ -2346,7 +2358,10 @@ impl State {
                 };
                 let h = hosted()?;
                 self.balance.invalidate();
-                self.job(u, async move {
+                if change.is_none() {
+                    panel(u, "Hosted privacy", "", "", &[]);
+                }
+                self.named_job(u, "Loading privacy settings", async move {
                     let saved = h.privacy(change).await?;
                     if saved.consent_diagnostics && matches!(change, Some(Change::Diagnostics(true)))
                     {
@@ -2379,6 +2394,7 @@ impl State {
                         self.job_after_login = Some(id.clone());
                     }
                 })?;
+                u.set_answer_error("".into());
                 self.named_job(u, "Checking job", async move {
                     Ok(Update::Job(h.job(&id).await?))
                 });
@@ -2482,13 +2498,7 @@ impl State {
                 let Some(_) = self.contribution_client(u)? else {
                     return Ok(());
                 };
-                panel(
-                    u,
-                    "Submit link",
-                    "Paste a public https:// media URL on line 1, and an optional note after a space or new line.",
-                    "https://…",
-                    &["Send link", "Contribute"],
-                );
+                link_form(u, "");
             }
             "Send link" => {
                 let Some(h) = self.contribution_client(u)? else {
@@ -2505,10 +2515,11 @@ impl State {
                     "Enter a public https:// link."
                 );
                 client::check_archive_note(&note)?;
+                u.set_answer_error("".into());
                 self.named_job(u, "Submitting link", async move {
                     Ok(Update::Receipt(
                         h.submit_link(&url, &note).await,
-                        ContributionDraft::Note(raw),
+                        ContributionDraft::Link(raw),
                     ))
                 });
             }
@@ -2521,28 +2532,30 @@ impl State {
             }
             "Dispute submission" => {
                 let _ = hosted()?;
-                panel(
-                    u,
-                    "Dispute submission",
-                    "Enter the rejected submission ID followed by a brief reason.",
-                    "sub_… reason",
-                    &["Send dispute", "My submissions"],
-                );
+                dispute_form(u, "");
             }
             "Send dispute" => {
-                let h = hosted()?;
+                let Some(h) = self.contribution_client(u)? else {
+                    return Ok(());
+                };
                 let raw = visible_answer(u).to_string();
                 let (sub_id, note) = raw
                     .trim()
                     .split_once(char::is_whitespace)
-                    .context("Enter <submission_id> followed by your reason")?;
+                    .context("Enter a submission ID followed by your reason.")?;
                 let sub_id = sub_id.to_owned();
                 let note = note.trim().to_owned();
+                ensure!(
+                    !note.is_empty(),
+                    "Enter a brief reason after the submission ID."
+                );
+                u.set_answer_error("".into());
                 self.named_job(u, "Submitting dispute", async move {
-                    let st = h.dispute_submission(&sub_id, &note).await?;
                     Ok(Update::Receipt(
-                        Ok(format!("disputed ({st})")),
-                        ContributionDraft::Note(raw),
+                        h.dispute_submission(&sub_id, &note)
+                            .await
+                            .map(|st| format!("disputed ({st})")),
+                        ContributionDraft::Dispute(raw),
                     ))
                 });
             }
@@ -3208,6 +3221,10 @@ fn report(u: &AppWindow, r: Result<()>) {
                 "",
                 &["Log in with JTech Forums"],
             );
+            return;
+        }
+        if !u.get_prompt().is_empty() {
+            u.set_answer_error(e.to_string().into());
             return;
         }
         u.warn(e.to_string().into());
@@ -3922,6 +3939,21 @@ fn hosted_dialogs_preserve_unsent_input() -> Result<()> {
     assert_eq!(u.get_results(), "sub_example");
     assert_eq!(u.get_actions().row_data(0).unwrap(), "Copy submission ID");
     assert_eq!(u.get_actions().row_count(), 1);
+    // Inline validation stays on open prompt dialogs instead of firing a toast.
+    job_form(&u, "", "Check a job");
+    let notices_before = u.get_notices().row_count();
+    report(&u, Err(anyhow::anyhow!("Enter a job ID")));
+    assert_eq!(u.get_answer_error(), "Enter a job ID");
+    assert_eq!(u.get_notices().row_count(), notices_before);
+    // Link and dispute drafts restore their own dialogs instead of the ZIP form.
+    ContributionDraft::Link("https://example.org/a.mp3 note".into()).restore(&u);
+    assert_eq!(u.get_panel(), "Submit link");
+    assert_eq!(u.get_answer(), "https://example.org/a.mp3 note");
+    assert_eq!(u.get_answer_error(), "");
+    ContributionDraft::Dispute("sub_1 wrong label".into()).restore(&u);
+    assert_eq!(u.get_panel(), "Dispute submission");
+    assert_eq!(u.get_answer(), "sub_1 wrong label");
+    close(&u);
     let text = with_preedit(
         "גוטן !\nצווייטע שורה".into(),
         "טאָג".into(),

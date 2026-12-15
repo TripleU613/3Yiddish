@@ -61,7 +61,7 @@ impl State {
             "Devices",
             "Last active",
             "",
-            &["Log out everywhere", "Account"],
+            &["Log out everywhere"],
         );
         u.set_device_rows(ModelRc::new(VecModel::from(rows)));
     }

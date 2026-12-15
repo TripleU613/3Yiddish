@@ -189,6 +189,12 @@ impl State {
                 ("App updates".into(), "App updates"),
                 ("About 3Yiddish".into(), "About 3Yiddish"),
             ] {
+                if (cfg!(target_os = "android")
+                    && matches!(action, "Chat settings" | "Compute settings"))
+                    || (query.is_empty() && matches!(action, "Devices" | "Hosted privacy"))
+                {
+                    continue;
+                }
                 add(&label, "", action, false);
                 if action == "Account" && !query.is_empty() {
                     for (title, target) in credit_links {
@@ -263,7 +269,8 @@ impl State {
                     || (action == "Send"
                         && u.get_file().is_empty()
                         && visible_draft(u).trim().is_empty())
-                    || (action == "Pair phone" && cfg!(target_os = "android"))
+                    || (matches!(action, "Pair phone" | "Open Playground" | "Compute settings")
+                        && cfg!(target_os = "android"))
                     || (action == "Copy last transcript"
                         && self.sessions[self.index].last_transcript().is_none())
                     || (action == "Copy last message"
@@ -359,6 +366,19 @@ impl State {
                 "Local tools",
                 "Chat settings",
             ] {
+                if cfg!(target_os = "android")
+                    && matches!(
+                        action,
+                        "Knowledge"
+                            | "Speak"
+                            | "Score transcripts"
+                            | "Offline benchmark"
+                            | "Chat evaluation"
+                            | "Chat settings"
+                    )
+                {
+                    continue;
+                }
                 match action {
                     "Account" => add("Account · JTech Forums and credits", "", action, false),
                     "Contribute" => {
@@ -438,7 +458,7 @@ impl State {
                 }
                 _ => {
                     self.command(u, &action)?;
-                    if from_settings && matches!(u.get_panel().as_str(), "Service" | "Mode") {
+                    if from_settings && !u.get_panel().is_empty() && u.get_panel() != "Settings" {
                         u.set_back_target("Settings".into());
                     }
                 }

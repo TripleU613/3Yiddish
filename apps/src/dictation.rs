@@ -84,7 +84,11 @@ impl State {
                     u,
                     c,
                     if u.get_service() == "Hosted" {
-                        "Hosted dictation uploads audio and uses credits. Review the draft before sending. Desktop dictation stays local."
+                        if cfg!(target_os = "android") {
+                            "Hosted dictation uploads audio and uses credits. Review the draft before sending."
+                        } else {
+                            "Hosted dictation uploads audio and uses credits. Review the draft before sending. Desktop dictation stays local."
+                        }
                     } else {
                         "Dictate with the local engine. Review the draft before sending."
                     },
