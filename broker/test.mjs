@@ -1,0 +1,777 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { fixture } from "./fixture.mjs";
+import { applyZeroHarmWatermark, deriveWatermarkBits, scoreWatermarkMatch } from "./src/watermark.mjs";
+
+// === Existing Native Login Contract Tests (100% preserved) ===
+for (const platform of ["cli", "desktop", "android"]) {
+  test(platform + " browser, exchange, credits, logout", async () => {
+    const { call, callback, state, verifier } = fixture();
+    const target = platform === "android" ? "threeyiddish://auth/callback" : "http://127.0.0.1:49152/callback";
+    const route = await callback(platform, target);
+    const reply = await call(route);
+    assert.equal(reply.status, 302);
+    assert.equal((await call(route)).status, 400);
+    const url = new URL(reply.headers.get("location"));
+    assert.equal(url.href.split("?")[0], target);
+    assert.equal(url.searchParams.get("state"), state);
+    const payload = { platform, state, verifier, code: url.searchParams.get("code") };
+    const exchange = () => call("auth/exchange", payload);
+    const result = await exchange();
+    assert.equal(result.status, 200);
+    assert.equal((await exchange()).status, 400);
+    const { token } = await result.json();
+    const credits = () => call("credits", undefined, token);
+    assert.deepEqual(await (await credits()).json(), { jtech_username: "Fixture", balance_credits: 0 });
+    assert.equal((await call("auth/revoke", {}, token)).status, 204);
+    assert.equal((await credits()).status, 401);
+  });
+}
+
+test("only supported return addresses and fresh codes", async () => {
+  const { db, start, call, callback, state, verifier } = fixture();
+  const target = "http://127.0.0.1:49152/callback";
+  assert.equal((await start("android", target)).status, 400);
+  assert.equal((await start("desktop", target + "?other")).status, 400);
+  const reply = await call(await callback("desktop", target));
+  const code = new URL(reply.headers.get("location")).searchParams.get("code");
+  db.exec("UPDATE auth_codes SET expires=0");
+  assert.equal((await call("auth/exchange", { code, state, verifier, platform: "desktop" })).status, 400);
+});
+
+// === Phase 1 & Phase 4 Backend Tests ===
+test("auth rotation (60s overlap), device sessions list, single revoke & revoke-all", async () => {
+  const { call, signIn } = fixture();
+  const s1 = await signIn("desktop");
+  const s2 = await signIn("android");
+  assert.ok(s1.session_id && s1.expires_at > 0);
+
+  const list1 = await (await call("auth/sessions", undefined, s1.token)).json();
+  assert.equal(list1.sessions.length, 2);
+  assert.equal(list1.sessions.filter(x => x.is_current).length, 1);
+
+  // Rotate s1 -> old token remains valid during 60s overlap, cannot re-rotate
+  const ref = await (await call("auth/refresh", {}, s1.token)).json();
+  assert.notEqual(ref.token, s1.token);
+  assert.equal((await call("credits", undefined, s1.token)).status, 200);
+  assert.equal((await call("auth/refresh", {}, s1.token)).status, 401);
+  assert.equal((await call("credits", undefined, ref.token)).status, 200);
+
+  // Revoke s2 remotely by session_id
+  assert.equal((await call(`auth/sessions/${s2.session_id}`, undefined, ref.token, { method: "DELETE" })).status, 204);
+  assert.equal((await call("credits", undefined, s2.token)).status, 401);
+
+  // Revoke-all logs out current session too
+  assert.equal((await call("auth/revoke-all", {}, ref.token)).status, 204);
+  assert.equal((await call("credits", undefined, ref.token)).status, 401);
+});
+
+test("starter credits TL0=30, TL1=150, TL>=2=300 (idempotent) + translate + STT hold/settle/refund + watermark + Private Note", async () => {
+  let runpodCalls = 0;
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    WATERMARK_SECRET: "test-wm-secret-key",
+    RUNPOD_DISPATCH: async ({ sync, input, job_id }) => {
+      runpodCalls += 1;
+      if (sync) return { status: "COMPLETED", output: { text: "סאפטוועיר אידיש דאלער" } };
+      return { id: "rp_" + job_id, status: "IN_QUEUE" };
+    },
+    RUNPOD_STATUS: async () => ({
+      status: "COMPLETED",
+      output: {
+        text: "אידיש סאפטוועיר גארבעדזש טראפיק",
+        audio_ms: 60000,
+        words: [{ word: "אידיש", start: 0.0, end: 0.5, confidence: 0.99 }],
+      },
+    }),
+  });
+
+  // TL0 user gets 30 credits; second sign-in does NOT double-grant
+  const u0 = await f.signIn("cli", { external_id: "100", username: "Newbie", trust_level: "0" });
+  assert.equal((await (await f.call("credits", undefined, u0.token)).json()).balance_credits, 30);
+  await f.signIn("desktop", { external_id: "100", username: "Newbie", trust_level: "0" });
+  assert.equal((await (await f.call("credits", undefined, u0.token)).json()).balance_credits, 30);
+
+  // TL1 user gets 150 credits; TL2+ regular gets 300 credits (idempotent)
+  const u1 = await f.signIn("desktop", { external_id: "101", username: "Regular", trust_level: "1" });
+  assert.equal((await (await f.call("credits", undefined, u1.token)).json()).balance_credits, 150);
+  const u2 = await f.signIn("desktop", { external_id: "102", username: "Veteran", trust_level: "2" });
+  assert.equal((await (await f.call("credits", undefined, u2.token)).json()).balance_credits, 300);
+  await f.signIn("cli", { external_id: "102", username: "Veteran", trust_level: "3" });
+  assert.equal((await (await f.call("credits", undefined, u2.token)).json()).balance_credits, 300);
+
+  // Enable opt-in model sharing for +2 cr/min cashback
+  await f.call("account/preferences", { consent_model_sharing: true }, u1.token, { method: "PATCH" });
+
+  // Sync translate (1 credit for <=500 chars)
+  const tr = await f.call("transcribe", { mode: "translate", direction: "en-yi", text: "Hello world" }, u1.token);
+  assert.equal(tr.status, 200);
+  const trBody = await tr.json();
+  assert.ok(trBody.text.length > 0);
+  assert.equal((await (await f.call("credits", undefined, u1.token)).json()).balance_credits, 149);
+
+  // Multipart STT (holds 20 cr for 120s declared, settles to 10 cr for actual 60s -> +10 refund + 2 cashback = 141!)
+  const fd = new FormData();
+  fd.set("mode", "stt");
+  fd.set("duration_ms", "120000");
+  fd.set("file", new Blob([new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4])], { type: "audio/wav" }), "take.wav");
+  const stt = await f.call("transcribe", fd, u1.token);
+  assert.equal(stt.status, 202);
+  const { job_id } = await stt.json();
+  assert.equal((await (await f.call("credits", undefined, u1.token)).json()).balance_credits, 129);
+  assert.equal(f.r2Store.size, 1);
+
+  const poll = await (await f.call(`jobs/${job_id}`, undefined, u1.token)).json();
+  assert.equal(poll.status, "completed");
+  assert.equal(poll.words.length, 1);
+  assert.equal([...f.r2Store.keys()].filter(k => k.startsWith("eph:")).length, 0); // Ephemeral R2 audio deleted immediately!
+  assert.equal([...f.r2Store.keys()].filter(k => k.startsWith("con:")).length, 1); // Opt-in shared clip queued for review!
+  assert.equal((await (await f.call("credits", undefined, u1.token)).json()).balance_credits, 141);
+
+  // Verify watermark matches derived bits
+  const wmRow = f.db.prepare("SELECT watermark_bits FROM jobs WHERE job_id=?").get(job_id);
+  const score = scoreWatermarkMatch(poll.text, wmRow.watermark_bits);
+  assert.ok(score.observed >= 3 && score.matched === score.observed);
+
+  // Private Note: zero result_json persisted, zero cashback, zero contribute clip, blocks telemetry/sample!
+  const fdPriv = new FormData();
+  fdPriv.set("mode", "stt");
+  fdPriv.set("duration_ms", "60000");
+  fdPriv.set("private_note", "1");
+  fdPriv.set("file", new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" }), "priv.wav");
+  const privRes = await f.call("transcribe", fdPriv, u1.token);
+  const privJobId = (await privRes.json()).job_id;
+  await f.call(`jobs/${privJobId}`, undefined, u1.token);
+  const privDb = f.db.prepare("SELECT result_json, private_note FROM jobs WHERE job_id=?").get(privJobId);
+  assert.equal(privDb.private_note, 1);
+  assert.equal(privDb.result_json, null);
+  assert.equal([...f.r2Store.keys()].filter(k => k.startsWith("con:")).length, 1); // Still 1 — Private Note NOT queued!
+  assert.equal((await (await f.call("credits", undefined, u1.token)).json()).balance_credits, 131); // -10, NO +2 cashback!
+  assert.equal((await f.call("telemetry/sample", { job_id: privJobId }, u1.token)).status, 403);
+  assert.ok(runpodCalls === 3);
+
+  // Withdrawing telemetry purges the opt-in open clip from BOTH D1 and R2_CONTRIBUTE!
+  assert.equal((await f.call("account/telemetry", undefined, u1.token, { method: "DELETE" })).status, 204);
+  assert.equal([...f.r2Store.keys()].filter(k => k.startsWith("con:")).length, 0);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM contribute_clips WHERE source_user_id=101").get().n, 0);
+});
+
+test("contribute consensus (+15 cr), self-review block, canary anti-farming, and SigV4 250 MiB ZIP flow", async () => {
+  const f = fixture({
+    R2_ACCOUNT_ID: "acct123",
+    R2_ACCESS_KEY_ID: "ak_test",
+    R2_SECRET_ACCESS_KEY: "sk_test",
+    R2_QUARANTINE_BUCKET: "3yiddish-quarantine",
+    ADMIN_JTECH_USER_IDS: "999",
+  });
+  const owner = await f.signIn("cli", { external_id: "10", username: "Owner" });
+  const r1 = await f.signIn("cli", { external_id: "11", username: "Rev1" });
+  const r2 = await f.signIn("cli", { external_id: "12", username: "Rev2" });
+  const admin = await f.signIn("desktop", { external_id: "999", username: "Usher" });
+
+  // Seed 1 open clip owned by user 10
+  await f.env.R2_CONTRIBUTE.put("clips/c1.wav", new Uint8Array([82, 73, 70, 70]));
+  f.db.prepare("INSERT INTO contribute_clips(clip_id, source_user_id, r2_audio_key, draft_text, duration_ms, created_at) VALUES(?,?,?,?,?,?)")
+    .run("c1", 10, "clips/c1.wav", "שלום עליך", 30000, Math.floor(Date.now() / 1000));
+
+  // Owner cannot pull or correct own clip
+  assert.equal((await f.call("contribute/next", undefined, owner.token)).status, 404);
+  assert.equal((await f.call("contribute/correct", { clip_id: "c1", text: "שלום עליכם" }, owner.token)).status, 403);
+
+  // Reviewer 1 pulls clip + audio, submits correction -> pending (no instant payout)
+  const nxt = await (await f.call("contribute/next", undefined, r1.token)).json();
+  assert.equal(nxt.clip_id, "c1");
+  assert.equal((await f.call("contribute/clips/c1/audio", undefined, r1.token)).status, 200);
+  const sub1 = await (await f.call("contribute/correct", { clip_id: "c1", text: "שלום עליכם" }, r1.token)).json();
+  assert.equal(sub1.status, "pending");
+  assert.equal((await (await f.call("credits", undefined, r1.token)).json()).balance_credits, 0);
+
+  // Reviewer 2 agrees -> 2-of-3 consensus triggers +15 credits for BOTH reviewers!
+  await f.call("contribute/correct", { clip_id: "c1", text: "שלום עליכם" }, r2.token);
+  assert.equal((await (await f.call("credits", undefined, r1.token)).json()).balance_credits, 15);
+  assert.equal((await (await f.call("credits", undefined, r2.token)).json()).balance_credits, 15);
+
+  // Presigned SigV4 R2 ZIP upload (rejects > 250 MiB, signs valid ZIP)
+  assert.equal((await f.call("contribute/upload-url", { filename: "huge.zip", bytes: 260 * 1024 * 1024 }, r1.token)).status, 413);
+  const up = await (await f.call("contribute/upload-url", { filename: "shiur.zip", bytes: 1024, user_note: "12m clean" }, r1.token)).json();
+  assert.ok(up.upload_url.includes("X-Amz-Signature=") && up.upload_url.includes("3yiddish-quarantine"));
+  const fin = await (await f.call("contribute/finalize", { submission_id: up.submission_id }, r1.token)).json();
+  assert.equal(fin.status, "review");
+
+  // Admin double gate: blocked without CF-Access header, allowed with CF-Access + pinned admin ID
+  assert.equal((await f.call("admin/uploads", undefined, admin.token)).status, 403);
+  assert.equal((await f.call("admin/uploads", undefined, r1.token, { headers: { "cf-access-authenticated-user-email": "admin@example.test" } })).status, 403);
+  const admHeaders = { "cf-access-authenticated-user-email": "admin@example.test" };
+  const q = await (await f.call("admin/uploads", undefined, admin.token, { headers: admHeaders })).json();
+  assert.equal(q.uploads.length, 1);
+
+  // Approve ZIP bounty (+1000 cr, 12 clean min) + verify audit log + opt-in Vue rankings
+  const app = await (await f.call(`admin/uploads/${up.submission_id}/approve`, { credits: 1000, clean_minutes: 12 }, admin.token, { headers: admHeaders })).json();
+  assert.equal(app.credits_awarded, 1000);
+  assert.equal((await (await f.call("credits", undefined, r1.token)).json()).balance_credits, 1015);
+  const aud = await (await f.call("admin/audit-log", undefined, admin.token, { headers: admHeaders })).json();
+  assert.ok(aud.entries.some(e => e.action === "approve_zip"));
+
+  // Default hidden on public leaderboard until user opts in!
+  assert.equal((await (await f.call("rankings/contributors")).json()).contributors.length, 0);
+  await f.call("account/preferences", { leaderboard_opt_in: true, display_name: "HeimishBuilder" }, r1.token, { method: "PATCH" });
+  const lb = await (await f.call("rankings/contributors")).json();
+  assert.equal(lb.contributors.length, 1);
+  assert.equal(lb.contributors[0].display_name, "HeimishBuilder");
+  assert.equal("jtech_user_id" in lb.contributors[0], false);
+  assert.equal("balance_credits" in lb.contributors[0], false);
+});
+
+test("diagnostics telemetry strict opt-in & forbidden PII/path rejection + withdrawal", async () => {
+  const f = fixture();
+  const u = await f.signIn("desktop");
+  // Default OFF -> 403
+  assert.equal((await f.call("telemetry/diagnostics", { app_version: "0.8.0" }, u.token)).status, 403);
+  await f.call("account/preferences", { consent_diagnostics: true }, u.token, { method: "PATCH" });
+  // Forbidden path or transcript -> 400
+  assert.equal((await f.call("telemetry/diagnostics", { err: "boom", filepath: "/home/user/a.wav" }, u.token)).status, 400);
+  assert.equal((await f.call("telemetry/diagnostics", { transcript: "שלום" }, u.token)).status, 400);
+  // Clean diagnostics -> 204
+  assert.equal((await f.call("telemetry/diagnostics", { app_version: "0.8.0", backend: "vulkan", crash_code: 0 }, u.token)).status, 204);
+  // Withdraw & purge -> 204, subsequent diagnostics blocked again
+  assert.equal((await f.call("account/telemetry", undefined, u.token, { method: "DELETE" })).status, 204);
+  assert.equal((await f.call("telemetry/diagnostics", { app_version: "0.8.0" }, u.token)).status, 403);
+});
+
+test("zero-harm watermark deterministic roundtrip", async () => {
+  const bits = await deriveWatermarkBits("secret-1", 42, "job_abc", 1797190000);
+  const { text, hits } = applyZeroHarmWatermark("אידיש סאפטוועיר גארבעדזש טראפיק דאלער", bits);
+  assert.equal(hits, 5);
+  assert.deepEqual(scoreWatermarkMatch(text, bits), { observed: 5, matched: 5 });
+});
+
+test("TL0 15m/day cap + auto-upgrade after 3 corrections, canary freeze, circuit breaker, ops pause, failed refund & admin controls", async () => {
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    ADMIN_JTECH_USER_IDS: "999",
+    RUNPOD_DISPATCH: async ({ job_id }) => ({ id: "rp_" + job_id, status: "IN_QUEUE" }),
+    RUNPOD_STATUS: async () => ({ status: "FAILED", error: "OOM" }),
+  });
+  const tl0 = await f.signIn("cli", { external_id: "200", username: "TL0User", trust_level: "0" });
+  const farmer = await f.signIn("cli", { external_id: "201", username: "Farmer", trust_level: "0" });
+  const admin = await f.signIn("desktop", { external_id: "999", username: "Usher", trust_level: "4" });
+  const admHeaders = { "cf-access-authenticated-user-email": "admin@example.test" };
+
+  // Give TL0User plenty of credits so daily cap is what triggers 429
+  await f.call("admin/users/200/adjust", { delta: 500, reason: "test_cap" }, admin.token, { headers: admHeaders });
+  const mkForm = ms => {
+    const fd = new FormData();
+    fd.set("mode", "stt");
+    fd.set("duration_ms", String(ms));
+    fd.set("file", new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" }), "a.wav");
+    return fd;
+  };
+  // 16 min exceeds TL0 15 min/day cap -> 429
+  assert.equal((await f.call("transcribe", mkForm(16 * 60 * 1000), tl0.token)).status, 429);
+
+  // Seed 4 canaries: Farmer fails all 4 -> auto-frozen (403); TL0User passes 3 -> upgrades to 60 min/day!
+  const now = Math.floor(Date.now() / 1000);
+  for (let i = 1; i <= 4; i++) {
+    f.db.prepare("INSERT INTO contribute_clips(clip_id, r2_audio_key, draft_text, duration_ms, is_canary, canary_gold_text, created_at) VALUES(?,?,?,?,1,?,?)")
+      .run(`can${i}`, `c${i}.wav`, "דראפט", 30000, "אמתער טעקסט", now + i);
+  }
+  for (let i = 1; i <= 4; i++) {
+    const r = await f.call("contribute/correct", { clip_id: `can${i}`, text: "garbage spam" }, farmer.token);
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).status, "pending"); // no canary oracle leak
+  }
+  assert.equal((await f.call("contribute/next", undefined, farmer.token)).status, 403);
+
+  for (let i = 1; i <= 3; i++) {
+    const r = await f.call("contribute/correct", { clip_id: `can${i}`, text: "אמתער טעקסט" }, tl0.token);
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).status, "pending");
+  }
+  const ledger = await (await f.call("credits/ledger", undefined, tl0.token)).json();
+  assert.equal(ledger.daily_audio_limit_min, 60);
+  assert.ok(ledger.entries.some(e => e.reason === "correction_reward"));
+
+  // Now 16 min STT succeeds for upgraded TL0 user; when Runpod reports FAILED -> full refund + ephemeral cleanup!
+  const beforeBal = (await (await f.call("credits", undefined, tl0.token)).json()).balance_credits;
+  const sub = await f.call("transcribe", mkForm(16 * 60 * 1000), tl0.token);
+  assert.equal(sub.status, 202);
+  const { job_id } = await sub.json();
+  const polled = await (await f.call(`jobs/${job_id}`, undefined, tl0.token)).json();
+  assert.equal(polled.status, "failed");
+  assert.equal((await (await f.call("credits", undefined, tl0.token)).json()).balance_credits, beforeBal);
+  assert.equal([...f.r2Store.keys()].filter(k => k.startsWith("eph:")).length, 0);
+
+  // Admin seal benchmark clip + public benchmark rankings
+  assert.equal(
+    (await f.call("admin/benchmark/seal", { clip_id: "can1", slice: "conversational", gold_text: "אמתער טעקסט" }, admin.token, { headers: admHeaders })).status,
+    200
+  );
+  const bench = await (await f.call("rankings/benchmark")).json();
+  assert.equal(bench.sealed_clips, 1);
+  assert.equal(bench.metric, "WW/100 v2");
+
+  // Ops kill switch pauses hosted inference immediately -> 503
+  await f.call("admin/ops", { hosted_paused: true }, admin.token, { headers: admHeaders });
+  assert.equal((await f.call("transcribe", { mode: "translate", direction: "yi-en", text: "שלום" }, tl0.token)).status, 503);
+  await f.call("admin/ops", { hosted_paused: false }, admin.token, { headers: admHeaders });
+
+  // Ban user wipes active sessions immediately
+  await f.call("admin/users/201/adjust", { banned: true, reason: "farmer_ban" }, admin.token, { headers: admHeaders });
+  assert.equal((await f.call("credits", undefined, farmer.token)).status, 401);
+});
+
+test("private preview gate: owner-only (ID 43), legacy Phase 0 session upgrade, zero public surface, fail-closed inference (0 charge)", async () => {
+  const f = fixture({
+    PRIVATE_ALLOWED_JTECH_USER_IDS: "43",
+    R2_EPHEMERAL: undefined,
+    R2_CONTRIBUTE: undefined,
+  });
+
+  // 1. Anonymous boundaries: rankings 404 (hidden), API routes 401, non-API 404
+  assert.equal((await f.call("rankings/contributors")).status, 404);
+  assert.equal((await f.call("rankings/benchmark")).status, 404);
+  assert.equal((await f.call("credits")).status, 401);
+  assert.equal((await f.call("credits/ledger")).status, 401);
+  assert.equal((await f.call("auth/sessions")).status, 401);
+  assert.equal((await f.call("transcribe", { mode: "translate", direction: "yi-en", text: "שלום" })).status, 401);
+  assert.equal((await f.call("admin/uploads")).status, 401);
+
+  // 2. Non-owner JTech sign-in blocked 403 BEFORE inserting user row or auth code
+  const badCb = await f.callback("desktop", "http://127.0.0.1:49152/callback", { external_id: "99", username: "Stranger" });
+  assert.equal((await f.call(badCb)).status, 403);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM users WHERE jtech_user_id=99").get().n, 0);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM auth_codes").get().n, 0);
+
+  // 3. Simulate pre-existing Phase 0 owner (ID 43, balance 10000) & Phase 0 4-col session (NULL new cols) + pre-existing non-owner session
+  const now = Math.floor(Date.now() / 1000);
+  const { createHash } = await import("node:crypto");
+  const ownerTok = "3y_tok_" + "A".repeat(43);
+  const ownerDigest = createHash("sha256").update(ownerTok).digest("hex");
+  const strangerTok = "3y_tok_" + "B".repeat(43);
+  const strangerDigest = createHash("sha256").update(strangerTok).digest("hex");
+  f.db.prepare("INSERT INTO users(jtech_user_id, jtech_username, balance_credits, created_at, last_login_at) VALUES(43, 'TripleU', 10000, ?, ?)").run(now - 60, now - 60);
+  f.db.prepare("INSERT INTO credit_ledger(id, user_id, delta, balance_after, reason, ref_id, created_at) VALUES('led_dev_1', 43, 10000, 10000, 'admin_adjust', 'dev_grant', ?)").run(now - 30);
+  f.db.prepare("INSERT INTO auth_sessions(digest, user_id, platform, expires) VALUES(?, 43, 'desktop', ?)").run(ownerDigest, now + 86400);
+  f.db.prepare("INSERT INTO users(jtech_user_id, jtech_username, balance_credits, created_at, last_login_at) VALUES(99, 'PreExisting', 0, ?, ?)").run(now - 60, now - 60);
+  f.db.prepare("INSERT INTO auth_sessions(digest, user_id, platform, expires) VALUES(?, 99, 'desktop', ?)").run(strangerDigest, now + 86400);
+
+  // Pre-existing non-owner session is rejected (401)
+  assert.equal((await f.call("credits", undefined, strangerTok)).status, 401);
+
+  // Pre-existing Phase 0 owner session works seamlessly & returns 10,000 balance + ledger + session!
+  assert.deepEqual(await (await f.call("credits", undefined, ownerTok)).json(), { jtech_username: "TripleU", balance_credits: 10000 });
+  const led = await (await f.call("credits/ledger", undefined, ownerTok)).json();
+  assert.equal(led.balance_credits, 10000);
+  assert.equal(led.entries.length, 1);
+  const ses = await (await f.call("auth/sessions", undefined, ownerTok)).json();
+  assert.equal(ses.sessions.length, 1);
+  assert.equal(ses.sessions[0].is_current, true);
+
+  // Owner fresh JTech sign-in still works AND preserves 10,000 balance (no extra starter credits)
+  const fresh = await f.signIn("android", { external_id: "43", username: "TripleU" });
+  assert.deepEqual(await (await f.call("credits", undefined, fresh.token)).json(), { jtech_username: "TripleU", balance_credits: 10000 });
+
+  // Owner admin stays DISABLED (403) when ADMIN_JTECH_USER_IDS is unset, even with CF Access header
+  assert.equal(
+    (await f.call("admin/uploads", undefined, ownerTok, { headers: { "cf-access-authenticated-user-email": "admin@example.test" } })).status,
+    403
+  );
+
+  // Inference unavailable -> fails closed 503 with ZERO credit charge, ZERO ledger rows added, ZERO jobs inserted!
+  const tr = await f.call("transcribe", { mode: "translate", direction: "yi-en", text: "שלום" }, ownerTok);
+  assert.equal(tr.status, 503);
+  const fd = new FormData();
+  fd.set("mode", "stt");
+  fd.set("duration_ms", "30000");
+  fd.set("file", new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" }), "a.wav");
+  const stt = await f.call("transcribe", fd, ownerTok);
+  assert.equal(stt.status, 503);
+  assert.equal((await (await f.call("credits", undefined, ownerTok)).json()).balance_credits, 10000);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM credit_ledger").get().n, 1);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM jobs").get().n, 0);
+
+  // Contribute empty & ZIP storage unconfigured fail closed
+  assert.equal((await f.call("contribute/next", undefined, ownerTok)).status, 404);
+  assert.equal((await f.call("contribute/upload-url", { filename: "a.zip", bytes: 100 }, ownerTok)).status, 503);
+});
+
+test("HMAC-signed internal ephemeral audio fetch (valid, tampered, post-cleanup 404) & scanner callback", async () => {
+  let seenAudioUrl = null;
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    EPHEMERAL_FETCH_SECRET: "ephemeral-hmac-secret-test-1234",
+    SCANNER_SECRET: "scanner-secret-token-test-5678",
+    R2_ACCOUNT_ID: "acct123",
+    R2_ACCESS_KEY_ID: "ak",
+    R2_SECRET_ACCESS_KEY: "sk",
+    R2_QUARANTINE_BUCKET: "3yiddish-quarantine",
+    RUNPOD_DISPATCH: async ({ input, job_id }) => {
+      seenAudioUrl = input.audio_url;
+      return { id: "rp_" + job_id, status: "IN_QUEUE" };
+    },
+    RUNPOD_STATUS: async () => ({
+      status: "COMPLETED",
+      output: { text: "שלום עליכם", audio_ms: 30000, words: [] },
+    }),
+  });
+  const u = await f.signIn("desktop", { external_id: "43", username: "TripleU", trust_level: "2" });
+  const fd = new FormData();
+  fd.set("mode", "stt");
+  fd.set("duration_ms", "30000");
+  fd.set("file", new Blob([new Uint8Array([82, 73, 70, 70, 9, 8, 7, 6])], { type: "audio/wav" }), "test.wav");
+  const sub = await f.call("transcribe", fd, u.token);
+  assert.equal(sub.status, 202);
+  const { job_id } = await sub.json();
+  assert.ok(seenAudioUrl && seenAudioUrl.includes(`/api/v1/internal/ephemeral/${job_id}?exp=`));
+
+  // Valid signed URL fetches exact audio bytes without Bearer auth
+  const relPath = seenAudioUrl.replace("https://yiddish.tripleu.org/api/v1/", "");
+  const okFetch = await f.call(relPath);
+  assert.equal(okFetch.status, 200);
+  assert.deepEqual(new Uint8Array(await okFetch.arrayBuffer()), new Uint8Array([82, 73, 70, 70, 9, 8, 7, 6]));
+
+  // Tampered signature -> 403
+  assert.equal((await f.call(relPath.slice(0, -1) + (relPath.endsWith("0") ? "1" : "0"))).status, 403);
+
+  // After job completes -> ephemeral audio deleted, same URL now 404!
+  const done = await (await f.call(`jobs/${job_id}`, undefined, u.token)).json();
+  assert.equal(done.status, "completed");
+  assert.equal((await f.call(relPath)).status, 404);
+
+  // Scanner callback rejects missing/bad token, accepts valid token & auto-rejects infected ZIP
+  const up = await (await f.call("contribute/upload-url", { filename: "bad.zip", bytes: 1024 }, u.token)).json();
+  await f.call("contribute/finalize", { submission_id: up.submission_id }, u.token);
+  assert.equal((await f.call(`internal/uploads/${up.submission_id}/scan`, { scan_status: "clean" })).status, 403);
+  const scanRes = await f.call(
+    `internal/uploads/${up.submission_id}/scan`,
+    { scan_status: "infected", summary: { reason: "executable_blocked" } },
+    undefined,
+    { headers: { "x-scanner-token": "scanner-secret-token-test-5678" } }
+  );
+  assert.equal(scanRes.status, 200);
+  const zrow = f.db.prepare("SELECT status, scan_status FROM zip_submissions WHERE submission_id=?").get(up.submission_id);
+  assert.equal(zrow.scan_status, "infected");
+  assert.equal(zrow.status, "rejected");
+});
+
+test("synchronous runsync worker error and async TIMED_OUT refund full credits immediately", async () => {
+  let callIdx = 0;
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    RUNPOD_DISPATCH: async ({ sync, job_id }) => {
+      callIdx += 1;
+      if (sync) return { status: "COMPLETED", output: { error: "Worker inference error: RuntimeError" } };
+      return { id: "rp_" + job_id, status: "IN_QUEUE" };
+    },
+    RUNPOD_STATUS: async () => ({ status: "TIMED_OUT", error: "execution timeout" }),
+  });
+  const u = await f.signIn("desktop", { external_id: "43", username: "TripleU", trust_level: "1" });
+  assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 150);
+
+  // Sync translate worker error -> 503 + full refund
+  const tr = await f.call("transcribe", { mode: "translate", direction: "en-yi", text: "Hello" }, u.token);
+  assert.equal(tr.status, 503);
+  assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 150);
+
+  // Async STT TIMED_OUT -> failed + full refund + ephemeral R2 deleted
+  const fd = new FormData();
+  fd.set("mode", "stt");
+  fd.set("duration_ms", "60000");
+  fd.set("file", new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" }), "t.wav");
+  const sub = await f.call("transcribe", fd, u.token);
+  assert.equal(sub.status, 202);
+  const { job_id } = await sub.json();
+  const polled = await (await f.call(`jobs/${job_id}`, undefined, u.token)).json();
+  assert.equal(polled.status, "failed");
+  assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 150);
+  assert.equal([...f.r2Store.keys()].filter(k => k.startsWith("eph:")).length, 0);
+  assert.equal(callIdx, 2);
+});
+
+test("hot Pod fast path returns 200 completed synchronously (0 R2 writes) and falls back seamlessly to Serverless when Pod is down", async () => {
+  let podUp = true;
+  let podCalls = 0;
+  let slCalls = 0;
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    WATERMARK_SECRET: "pod-test-wm-key",
+    POD_DISPATCH: async ({ mode, audioBytes }) => {
+      podCalls += 1;
+      if (!podUp) return null;
+      if (mode === "translate") return { status: "COMPLETED", output: { text: "שלום" } };
+      assert.ok(audioBytes && audioBytes.byteLength === 4);
+      return {
+        status: "COMPLETED",
+        output: { text: "אידיש סאפטוועיר", audio_ms: 4000, words: [{ word: "אידיש", start: 0, end: 0.4, confidence: 0.95 }] },
+      };
+    },
+    RUNPOD_DISPATCH: async ({ job_id }) => {
+      slCalls += 1;
+      return { id: "rp_" + job_id, status: "IN_QUEUE" };
+    },
+    RUNPOD_STATUS: async () => ({
+      status: "COMPLETED",
+      output: { text: "שלום עליכם", audio_ms: 3000, words: [] },
+    }),
+  });
+
+  const u = await f.signIn("android", { external_id: "43", username: "TripleU", trust_level: "1" });
+  const fd1 = new FormData();
+  fd1.set("mode", "stt");
+  fd1.set("duration_ms", "4000");
+  fd1.set("file", new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" }), "a.wav");
+  const fast = await f.call("transcribe", fd1, u.token);
+  assert.equal(fast.status, 200);
+  const fastBody = await fast.json();
+  assert.equal(fastBody.status, "completed");
+  assert.equal(fastBody.audio_ms, 4000);
+  assert.equal(fastBody.words.length, 1);
+  assert.equal(podCalls, 1);
+  assert.equal(slCalls, 0);
+  assert.equal(f.r2Store.size, 0); // Zero R2 writes on hot Pod fast path!
+
+  // Now simulate Pod stopped -> falls back transparently to Serverless (202 + R2 + poll)!
+  podUp = false;
+  const fd2 = new FormData();
+  fd2.set("mode", "stt");
+  fd2.set("duration_ms", "3000");
+  fd2.set("file", new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" }), "b.wav");
+  const fb = await f.call("transcribe", fd2, u.token);
+  assert.equal(fb.status, 202);
+  const { job_id } = await fb.json();
+  assert.equal(podCalls, 2);
+  assert.equal(slCalls, 1);
+  const polled = await (await f.call(`jobs/${job_id}`, undefined, u.token)).json();
+  assert.equal(polled.status, "completed");
+  assert.equal([...f.r2Store.keys()].filter(k => k.startsWith("eph:")).length, 0);
+});
+
+test("POST /api/v1/live/chunk supports stt + speech_en with fair preview billing, clean English output, stale drop, waitUntil, zero retention, and fail-closed 503", async () => {
+  let podUp = true;
+  let staleNext = false;
+  let lastPodReq = null;
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    WATERMARK_SECRET: "live-wm-key",
+    POD_DISPATCH: async req => {
+      lastPodReq = req;
+      const { mode, direction } = req;
+      if (!podUp) return null;
+      if (staleNext && !req.isFinal) {
+        staleNext = false;
+        return { status: "STALE_PREVIEW" };
+      }
+      if (mode === "translate" && direction === "en-yi") {
+        return { status: "COMPLETED", output: { text: "א גוטן מארגן" } };
+      }
+      if (mode === "speech_en") {
+        return {
+          status: "COMPLETED",
+          output: { text: "שלום עליכם\nEnglish:\nHello there", audio_ms: 5000, words: [{ word: "שלום", start: 0, end: 0.4, confidence: 0.9 }] },
+        };
+      }
+      return {
+        status: "COMPLETED",
+        output: { text: "Good morning", audio_ms: 3000, words: [{ word: "Good", start: 0, end: 0.4, confidence: 0.96 }] },
+      };
+    },
+  });
+  const u = await f.signIn("android", { external_id: "43", username: "TripleU", trust_level: "1" });
+  const mkChunk = (mode, isFinal, ms = 3000) => {
+    const fd = new FormData();
+    fd.set("mode", mode);
+    fd.set("final", isFinal ? "true" : "false");
+    fd.set("duration_ms", String(ms));
+    fd.set("file", new Blob([new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4])], { type: "audio/wav" }), "live.wav");
+    return fd;
+  };
+
+  // Anonymous blocked 401
+  assert.equal((await f.call("live/chunk", mkChunk("stt", false))).status, 401);
+
+  // First 3 rolling previews are free (0 credits charged)
+  for (let i = 0; i < 3; i++) {
+    const r = await f.call("live/chunk", mkChunk("stt", false), u.token);
+    assert.equal(r.status, 200);
+    const body = await r.json();
+    assert.equal(body.credits_charged, 0);
+    assert.equal(body.balance_credits, 150);
+  }
+  // 4th consecutive preview with no final triggers 1-credit anti-abuse charge
+  const p4 = await (await f.call("live/chunk", mkChunk("stt", false), u.token)).json();
+  assert.equal(p4.credits_charged, 1);
+  assert.equal(p4.balance_credits, 149);
+
+  // Committed final STT (3s -> 1 credit, zero R2 writes, zero result_json stored)
+  const finStt = await (await f.call("live/chunk", mkChunk("stt", true, 3000), u.token)).json();
+  assert.equal(finStt.credits_charged, 1);
+  assert.equal(finStt.balance_credits, 148);
+  assert.equal(finStt.words.length, 1);
+  assert.equal(f.r2Store.size, 0);
+  const jRow = f.db.prepare("SELECT result_json, r2_audio_key, duration_ms FROM jobs WHERE job_id=?").get(finStt.job_id);
+  assert.equal(jRow.result_json, null);
+  assert.equal(jRow.r2_audio_key, null);
+  assert.equal(jRow.duration_ms, 3000);
+
+  // Committed final Live Speech->English (5s -> 2 credits at 15 cr/min, clean English text + separate yiddish_text)
+  const finEn = await (await f.call("live/chunk", mkChunk("speech_en", true, 5000), u.token)).json();
+  assert.equal(finEn.mode, "speech_en");
+  assert.equal(finEn.credits_charged, 2);
+  assert.equal(finEn.balance_credits, 146);
+  assert.equal(finEn.text, "Hello there");
+  assert.equal(finEn.yiddish_text, "שלום עליכם");
+  assert.deepEqual(finEn.words, []);
+  assert.equal(lastPodReq.live, true);
+  assert.equal(lastPodReq.isFinal, true);
+
+  // Stale preview dropped by Pod returns 200 skipped with 0 charge so Live mode stays connected
+  staleNext = true;
+  const staleRes = await f.call("live/chunk", mkChunk("stt", false, 1500), u.token);
+  assert.equal(staleRes.status, 200);
+  const staleBody = await staleRes.json();
+  assert.equal(staleBody.skipped, true);
+  assert.equal(staleBody.text, "");
+  assert.equal(staleBody.credits_charged, 0);
+  assert.equal(staleBody.balance_credits, 146);
+
+  // Non-blocking ctx.waitUntil commits live persistence cleanly after response returns AND uses exactly 1 D1 batch call before GPU!
+  const pending = [];
+  let prePrepares = 0;
+  let preBatches = 0;
+  let beforeGpuPrepares = 0;
+  let beforeGpuBatches = 0;
+  const origPrepare = f.env.DB.prepare;
+  const origBatch = f.env.DB.batch;
+  const origPod = f.env.POD_DISPATCH;
+  f.env.DB.prepare = q => {
+    prePrepares += 1;
+    return origPrepare(q);
+  };
+  f.env.DB.batch = stmts => {
+    preBatches += 1;
+    return origBatch(stmts);
+  };
+  f.env.POD_DISPATCH = async req => {
+    beforeGpuPrepares = prePrepares;
+    beforeGpuBatches = preBatches;
+    return await origPod(req);
+  };
+  const wuRes = await f.call("live/chunk", mkChunk("stt", true, 3000), u.token, {
+    ctx: { waitUntil: p => pending.push(p) },
+  });
+  f.env.DB.prepare = origPrepare;
+  f.env.DB.batch = origBatch;
+  f.env.POD_DISPATCH = origPod;
+  assert.equal(wuRes.status, 200);
+  assert.equal(beforeGpuBatches, 1, "live/chunk must hit D1 in exactly 1 batch roundtrip before GPU");
+  assert.equal(beforeGpuPrepares, 4, "no extra standalone D1 queries before GPU");
+  const wuBody = await wuRes.json();
+  assert.equal(wuBody.credits_charged, 1);
+  assert.equal(wuBody.balance_credits, 145);
+  assert.equal(pending.length, 1);
+  await Promise.all(pending);
+  assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 145);
+
+  // Committed final Live English->Yiddish (speech_yi chains stt + translate en-yi!)
+  const finYi = await (await f.call("live/chunk", mkChunk("speech_yi", true, 3000), u.token)).json();
+  assert.equal(finYi.mode, "speech_yi");
+  assert.equal(finYi.credits_charged, 1);
+  assert.equal(finYi.balance_credits, 144);
+  assert.equal(finYi.text, "א גוטן מארגן");
+
+  // Pod unavailable -> 503 fail closed with 0 credits charged
+  podUp = false;
+  assert.equal((await f.call("live/chunk", mkChunk("stt", true, 3000), u.token)).status, 503);
+  assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 144);
+});
+
+test("static site assets serve homepage, /rankings, /benchmark, and exact files while missing installer scripts stay strict 404", async () => {
+  const { default: worker } = await import("./worker.mjs");
+  const files = new Map([
+    ["/index.html", { body: "<!doctype html><div id=app></div>", ct: "text/html; charset=utf-8" }],
+    ["/assets/index.js", { body: "console.log('ok')", ct: "application/javascript" }],
+  ]);
+  const env = {
+    ASSETS: {
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        const hit = files.get(p);
+        if (!hit) return new Response("Not found", { status: 404 });
+        return new Response(hit.body, { status: 200, headers: { "Content-Type": hit.ct } });
+      },
+    },
+  };
+  for (const path of ["/", "/rankings", "/rankings/", "/benchmark", "/benchmark/"]) {
+    const r = await worker.fetch(new Request(`https://yiddish.tripleu.org${path}`), env);
+    assert.equal(r.status, 200, path);
+    assert.ok((await r.text()).includes("<div id=app>"));
+  }
+  const js = await worker.fetch(new Request("https://yiddish.tripleu.org/assets/index.js"), env);
+  assert.equal(js.status, 200);
+  // Unavailable installer scripts and unknown paths MUST return 404, NEVER SPA HTML!
+  for (const path of ["/install-app.sh", "/install-app.ps1", "/nope"]) {
+    const r = await worker.fetch(new Request(`https://yiddish.tripleu.org${path}`), env);
+    assert.equal(r.status, 404, path);
+  }
+  // When an installer script IS bundled, serve it as text/plain
+  files.set("/install-app.sh", { body: "#!/bin/sh\necho ok\n", ct: "application/x-sh" });
+  const sh = await worker.fetch(new Request("https://yiddish.tripleu.org/install-app.sh"), env);
+  assert.equal(sh.status, 200);
+  assert.equal(sh.headers.get("content-type"), "text/plain; charset=utf-8");
+});
+
+test("JTech-gated local model download enforces auth, trust level, pause, 30d cap, signed URL & HTTP Range resume", async () => {
+  const f = fixture({
+    EPHEMERAL_FETCH_SECRET: "model-sign-test-secret",
+  });
+  const payload = new Uint8Array([0x47, 0x47, 0x55, 0x46, 1, 2, 3, 4, 5, 6]);
+  await f.env.R2_MODELS.put("v4/yiddish-frontier-v4-q4_k_m.gguf", payload);
+
+  // Anonymous blocked on manifest (401) and unsigned file (403)
+  assert.equal((await f.call("models/latest")).status, 401);
+  assert.equal((await f.call("models/v4/file?uid=43&exp=9999999999&sig=" + "0".repeat(64))).status, 403);
+
+  // Signed-in JTech user receives manifest + signed URL
+  const u = await f.signIn("desktop", { external_id: "43", username: "TripleU", trust_level: "1" });
+  const r1 = await f.call("models/latest", undefined, u.token);
+  assert.equal(r1.status, 200);
+  const manifest = await r1.json();
+  assert.equal(manifest.filename, "yiddish-frontier-v4-q4_k_m.gguf");
+  assert.equal(manifest.bytes, payload.byteLength);
+  assert.ok(manifest.download_url.startsWith("https://yiddish.tripleu.org/api/v1/models/v4/file?"));
+
+  // HEAD, full GET, and HTTP Range 206 resume all work with the signed URL
+  const dlRoute = manifest.download_url.replace("https://yiddish.tripleu.org/api/v1/", "");
+  const headRes = await f.call(dlRoute, undefined, undefined, { method: "HEAD" });
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get("content-length"), String(payload.byteLength));
+  assert.equal(headRes.headers.get("accept-ranges"), "bytes");
+
+  const fullRes = await f.call(dlRoute);
+  assert.equal(fullRes.status, 200);
+  assert.deepEqual(new Uint8Array(await fullRes.arrayBuffer()), payload);
+
+  const partRes = await f.call(dlRoute, undefined, undefined, { headers: { Range: "bytes=0-3" } });
+  assert.equal(partRes.status, 206);
+  assert.equal(partRes.headers.get("content-range"), "bytes 0-3/10");
+  assert.deepEqual(new Uint8Array(await partRes.arrayBuffer()), payload.slice(0, 4));
+
+  // Tampered uid/sig blocked 403
+  assert.equal((await f.call(dlRoute.replace("uid=43", "uid=44"))).status, 403);
+
+  // Trust level gate blocks TL0 when model_download_min_tl=1
+  const u0 = await f.signIn("cli", { external_id: "50", username: "NewUser", trust_level: "0" });
+  f.db.prepare("INSERT INTO system_kv(key, value, updated_at) VALUES('model_download_min_tl', '1', 1)").run();
+  assert.equal((await f.call("models/latest", undefined, u0.token)).status, 403);
+
+  // Pause kill switch blocks everyone 503
+  f.db.prepare("INSERT INTO system_kv(key, value, updated_at) VALUES('model_downloads_paused', '1', 1)").run();
+  assert.equal((await f.call("models/latest", undefined, u.token)).status, 503);
+  f.db.prepare("DELETE FROM system_kv WHERE key='model_downloads_paused'").run();
+
+  // 30-day per-user download cap (5 allowed, 6th returns 429)
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await f.call("models/latest", undefined, u.token)).status, 200);
+  }
+  assert.equal((await f.call("models/latest", undefined, u.token)).status, 429);
+});
