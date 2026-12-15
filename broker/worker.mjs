@@ -1,4 +1,4 @@
-import { handleAdminRoutes, handlePublicRankings } from "./src/admin_rankings.mjs";
+import { handleAdminRoutes, handlePublicRankings, verifyAdminApiKey } from "./src/admin_rankings.mjs";
 import {
   CREDIT_RATES,
   checkGlobalOpsGate,
@@ -12,6 +12,7 @@ import {
 } from "./src/credits.mjs";
 import { createPresignedR2GetUrl, createPresignedR2PutUrl } from "./src/r2_sign.mjs";
 import { applyZeroHarmWatermark, deriveWatermarkBits } from "./src/watermark.mjs";
+import { enqueueAdminWebhook } from "./src/webhooks.mjs";
 
 const origin = "https://yiddish.tripleu.org";
 const base = "/api/v1/";
@@ -259,7 +260,7 @@ async function pollRunpodStatus(env, runpodJobId) {
   return await resp.json();
 }
 
-async function finalizeCompletedJob(env, sql, job, user, output, now) {
+async function finalizeCompletedJob(env, sql, job, user, output, now, { rawAudioBytes = null, ctx = null } = {}) {
   const actualMs = Number(output?.audio_ms || (output?.duration ? output.duration * 1000 : 0) || job.duration_ms || 0);
   const finalCredits =
     job.mode === "translate"
@@ -294,7 +295,16 @@ async function finalizeCompletedJob(env, sql, job, user, output, now) {
     const dayKey = `daily_spend_cents_${utcDayKey(now)}`;
     const prev = Number(await getSystemSetting(sql, dayKey, "0"));
     const addCents = Math.max(1, Math.ceil((actualMs / 60000) * CREDIT_RATES.EST_CENTS_PER_AUDIO_MIN));
-    await setSystemSetting(sql, dayKey, String(prev + addCents), now);
+    const nextSpent = prev + addCents;
+    await setSystemSetting(sql, dayKey, String(nextSpent), now);
+    const capCents = Number(await getSystemSetting(sql, "daily_spend_cap_cents", String(CREDIT_RATES.DEFAULT_DAILY_SPEND_CAP_CENTS)));
+    if (prev < capCents && nextSpent >= capCents) {
+      enqueueAdminWebhook(ctx, env, sql, "ops.spend_cap_hit", {
+        utc_day: utcDayKey(now),
+        spent_cents: nextSpent,
+        cap_cents: capCents,
+      }, now);
+    }
   }
 
   // Zero-harm 64-bit orthographic watermark on hosted Yiddish text output
@@ -312,19 +322,20 @@ async function finalizeCompletedJob(env, sql, job, user, output, now) {
     cashback > 0 &&
     job.private_note === 0 &&
     user.consent_model_sharing === 1 &&
-    job.r2_audio_key &&
     typeof output?.text === "string" &&
     output.text.trim() &&
-    env.R2_EPHEMERAL &&
-    typeof env.R2_EPHEMERAL.get === "function" &&
     env.R2_CONTRIBUTE &&
     typeof env.R2_CONTRIBUTE.put === "function"
   ) {
-    const obj = await env.R2_EPHEMERAL.get(job.r2_audio_key).catch(() => null);
-    if (obj && obj.body) {
+    let audioPayload = rawAudioBytes;
+    if (!audioPayload && job.r2_audio_key && env.R2_EPHEMERAL && typeof env.R2_EPHEMERAL.get === "function") {
+      const obj = await env.R2_EPHEMERAL.get(job.r2_audio_key).catch(() => null);
+      if (obj && obj.body) audioPayload = obj.body;
+    }
+    if (audioPayload) {
       const clipId = makeId("clp");
       const conKey = `shared/${clipId}.wav`;
-      await env.R2_CONTRIBUTE.put(conKey, obj.body);
+      await env.R2_CONTRIBUTE.put(conKey, audioPayload, { httpMetadata: { contentType: "audio/wav" } });
       await sql(
         "INSERT INTO contribute_clips(clip_id, source_user_id, source_job_id, r2_audio_key, draft_text, duration_ms, pool, status, created_at) VALUES(?,?,?,?,?,?, 'train_pool', 'open', ?)",
         clipId,
@@ -335,6 +346,12 @@ async function finalizeCompletedJob(env, sql, job, user, output, now) {
         actualMs,
         now
       ).run();
+      enqueueAdminWebhook(ctx, env, sql, "clip.shared", {
+        clip_id: clipId,
+        duration_ms: actualMs,
+        pool: "train_pool",
+        audio_path: `/api/v1/admin/clips/${clipId}/audio`,
+      }, now);
     }
   }
 
@@ -484,6 +501,50 @@ async function broker(request, env, ctx) {
     });
   }
 
+  // 1e. Native HMAC-signed ZIP upload directly to R2_QUARANTINE (PUT /api/v1/contribute/upload/{submission_id})
+  const mZipPut = /^PUT contribute\/upload\/([A-Za-z0-9_-]{1,128})$/.exec(route);
+  if (mZipPut) {
+    const signSecret = env.EPHEMERAL_FETCH_SECRET;
+    if (!signSecret || !env.R2_QUARANTINE || typeof env.R2_QUARANTINE.put !== "function") {
+      return error(503, "ZIP upload storage unavailable.");
+    }
+    const subId = mZipPut[1];
+    const expStr = param("exp");
+    const lenStr = param("len");
+    const sig = param("sig");
+    const exp = Number(expStr);
+    const expectedLen = Number(lenStr);
+    if (
+      !/^\d{10,12}$/.test(expStr) ||
+      !/^\d{1,12}$/.test(lenStr) ||
+      !Number.isFinite(exp) ||
+      exp < now ||
+      exp > now + 1800 ||
+      !Number.isInteger(expectedLen) ||
+      expectedLen < 4 ||
+      expectedLen > ZIP_LIMIT_BYTES
+    ) {
+      return error(403, "Expired or invalid upload link.");
+    }
+    if (!(await verifyHmacHex(signSecret, `zip:${subId}:${expStr}:${lenStr}`, sig))) {
+      return error(403, "Invalid upload signature.");
+    }
+    const sub = await sql("SELECT submission_id, r2_key, bytes, status FROM zip_submissions WHERE submission_id = ?", subId).first();
+    if (!sub || sub.status !== "uploading" || Number(sub.bytes) !== expectedLen) {
+      return error(404, "Upload session not found or already closed.");
+    }
+    const clHeader = request.headers.get("content-length");
+    if (clHeader !== null && Number(clHeader) !== expectedLen) {
+      return error(400, "Content-Length mismatch.");
+    }
+    const bodyBuf = await request.arrayBuffer();
+    if (bodyBuf.byteLength !== expectedLen) {
+      return error(400, "Uploaded byte length mismatch.");
+    }
+    await env.R2_QUARANTINE.put(sub.r2_key, bodyBuf, { httpMetadata: { contentType: "application/zip" } });
+    return new Response(null, { status: 200, headers });
+  }
+
   // 1c. Scanner daemon callback for private ZIP quarantine scan results (authenticated via SCANNER_SECRET)
   const mScan = /^POST internal\/uploads\/([A-Za-z0-9_-]{1,128})\/scan$/.exec(route);
   if (mScan) {
@@ -518,6 +579,12 @@ async function broker(request, env, ctx) {
         subId
       ).run();
     }
+    enqueueAdminWebhook(ctx, env, sql, "upload.scanned", {
+      submission_id: subId,
+      scan_status: scanStatus,
+      summary: body.summary || {},
+      review_path: `/api/v1/admin/uploads/${subId}`,
+    }, now);
     return Response.json({ status: "ok", submission_id: subId, scan_status: scanStatus }, { headers });
   }
 
@@ -901,6 +968,27 @@ async function broker(request, env, ctx) {
     );
   }
 
+  // Headless ops-agent auth for /api/v1/admin/* using 256-bit ADMIN_API_SECRET (when no JTech user token is attached)
+  const rawAuthHeader = request.headers.get("authorization") || "";
+  if (route.includes(" admin/") && !rawAuthHeader.startsWith("Bearer 3y_tok_")) {
+    if (await verifyAdminApiKey(request, env)) {
+      return await handleAdminRoutes({
+        request,
+        route,
+        url,
+        env,
+        sql,
+        user: null,
+        adminKeyValid: true,
+        now,
+        headers,
+        error,
+        makeId,
+        hash,
+      });
+    }
+  }
+
   // Everything below requires an active Bearer session
   const user = await authenticateBearer(request, sql, now, allowedOwners, ctx);
   if (!user) return error(401, "Sign in required.");
@@ -949,6 +1037,14 @@ async function broker(request, env, ctx) {
       JSON.stringify({ model_id: FRONTIER_V4_MODEL.model_id, version: FRONTIER_V4_MODEL.version }),
       now
     ).run();
+
+    enqueueAdminWebhook(ctx, env, sql, "model.downloaded", {
+      user_id: user.jtech_user_id,
+      jtech_username: user.jtech_username,
+      trust_level: user.trust_level || 0,
+      version: FRONTIER_V4_MODEL.version,
+      grants_30d: Number(recent?.n || 0) + 1,
+    }, now);
 
     return Response.json(
       {
@@ -1213,7 +1309,7 @@ async function broker(request, env, ctx) {
       });
       if (podRes && podRes.status === "COMPLETED" && podRes.output) {
         const jobRow = await sql("SELECT * FROM jobs WHERE job_id = ?", jobId).first();
-        const done = await finalizeCompletedJob(env, sql, jobRow, user, podRes.output, now);
+        const done = await finalizeCompletedJob(env, sql, jobRow, user, podRes.output, now, { rawAudioBytes: audioBytes, ctx });
         return Response.json(done, { status: 200, headers });
       }
     }
@@ -1270,7 +1366,7 @@ async function broker(request, env, ctx) {
 
     if (rp.status === "COMPLETED" && rp.output) {
       const jobRow = await sql("SELECT * FROM jobs WHERE job_id = ?", jobId).first();
-      const done = await finalizeCompletedJob(env, sql, jobRow, user, rp.output, now);
+      const done = await finalizeCompletedJob(env, sql, jobRow, user, rp.output, now, { ctx });
       return Response.json(done, { status: 200, headers });
     }
 
@@ -1294,7 +1390,7 @@ async function broker(request, env, ctx) {
     const rp = await pollRunpodStatus(env, job.runpod_job_id || job.job_id);
     if (!rp) return Response.json({ status: "running", job_id: job.job_id }, { headers });
     if (rp.status === "COMPLETED" && rp.output && typeof rp.output.error !== "string") {
-      const done = await finalizeCompletedJob(env, sql, job, user, rp.output, now);
+      const done = await finalizeCompletedJob(env, sql, job, user, rp.output, now, { ctx });
       return Response.json(done, { headers });
     }
     if (
@@ -1377,6 +1473,14 @@ async function broker(request, env, ctx) {
       const passed = (user.canary_passed || 0) + (pass ? 1 : 0);
       const freeze = seen >= 4 && passed / seen < 0.7 ? 1 : user.earning_frozen;
       await sql("UPDATE users SET canary_seen=?, canary_passed=?, earning_frozen=? WHERE jtech_user_id=?", seen, passed, freeze, user.jtech_user_id).run();
+      if (freeze === 1 && user.earning_frozen !== 1) {
+        enqueueAdminWebhook(ctx, env, sql, "user.canary_frozen", {
+          user_id: user.jtech_user_id,
+          jtech_username: user.jtech_username,
+          canary_seen: seen,
+          canary_passed: passed,
+        }, now);
+      }
       if (pass) {
         corrStatus = "accepted";
         await sql(
@@ -1453,6 +1557,12 @@ async function broker(request, env, ctx) {
             nowSec: now,
           });
         }
+        enqueueAdminWebhook(ctx, env, sql, "clip.consensus", {
+          clip_id: clipId,
+          agreed_count: group.length,
+          pool: clip.pool,
+          review_path: `/api/v1/admin/clips/${clipId}`,
+        }, now);
         break;
       }
     }
@@ -1475,13 +1585,19 @@ async function broker(request, env, ctx) {
     const submissionId = makeId("sub");
     const safeName = filename.replace(/[^A-Za-z0-9._-]/g, "_");
     const r2Key = `quarantine/${user.jtech_user_id}/${submissionId}/${safeName}`;
-    const uploadUrl = await createPresignedR2PutUrl(env, {
+    let uploadUrl = await createPresignedR2PutUrl(env, {
       objectKey: r2Key,
       contentType: "application/zip",
       contentLength: bytes,
       expiresInSec: 1200,
       nowSec: now,
     });
+    if (!uploadUrl && env.R2_QUARANTINE && typeof env.R2_QUARANTINE.put === "function" && env.EPHEMERAL_FETCH_SECRET) {
+      const expStr = String(now + 1200);
+      const lenStr = String(bytes);
+      const sig = await hmacHex(env.EPHEMERAL_FETCH_SECRET, `zip:${submissionId}:${expStr}:${lenStr}`);
+      uploadUrl = `${origin}${base}contribute/upload/${submissionId}?exp=${expStr}&len=${lenStr}&sig=${sig}`;
+    }
     if (!uploadUrl) return error(503, "ZIP upload storage not configured yet.");
     await sql(
       `INSERT INTO zip_submissions(submission_id, user_id, filename, bytes, user_note, r2_key, status, created_at, updated_at)
@@ -1503,13 +1619,24 @@ async function broker(request, env, ctx) {
     const submissionId = String(body.submission_id || "");
     if (!SAFE_ID_RE.test(submissionId)) return error(400, "Invalid submission_id.");
     const sub = await sql(
-      "SELECT submission_id, status FROM zip_submissions WHERE submission_id = ? AND user_id = ?",
+      "SELECT submission_id, filename, bytes, user_note, status FROM zip_submissions WHERE submission_id = ? AND user_id = ?",
       submissionId,
       user.jtech_user_id
     ).first();
     if (!sub) return error(404, "Submission not found.");
     if (sub.status === "uploading") {
       await sql("UPDATE zip_submissions SET status='review', updated_at=? WHERE submission_id=?", now, submissionId).run();
+      enqueueAdminWebhook(ctx, env, sql, "upload.finalized", {
+        submission_id: submissionId,
+        user_id: user.jtech_user_id,
+        jtech_username: user.jtech_username,
+        trust_level: user.trust_level || 0,
+        filename: sub.filename,
+        bytes: sub.bytes,
+        user_note: sub.user_note || "",
+        review_path: `/api/v1/admin/uploads/${submissionId}`,
+        download_path: `/api/v1/admin/uploads/${submissionId}/download`,
+      }, now);
     }
     return Response.json({ status: "review", submission_id: submissionId }, { headers });
   }

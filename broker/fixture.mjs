@@ -11,18 +11,20 @@ export function fixture(extraEnv = {}) {
   db.exec(readFileSync(new URL("./migrations/0003_phase1_hosted.sql", import.meta.url), "utf8"));
   const secret = randomBytes(32).toString("hex");
   const r2Store = new Map();
+  const toBytes = v =>
+    v instanceof Uint8Array ? v : v instanceof ArrayBuffer ? new Uint8Array(v) : new TextEncoder().encode(String(v));
   const makeBucket = prefix => ({
     put: async (key, val) => { r2Store.set(`${prefix}:${key}`, val); },
     head: async key => {
       const v = r2Store.get(`${prefix}:${key}`);
       if (!v) return null;
-      const bytes = v instanceof Uint8Array ? v : new TextEncoder().encode(String(v));
+      const bytes = toBytes(v);
       return { size: bytes.byteLength, httpEtag: `"etag-${bytes.byteLength}"` };
     },
     get: async (key, opts = {}) => {
       const v = r2Store.get(`${prefix}:${key}`);
       if (!v) return null;
-      const bytes = v instanceof Uint8Array ? v : new TextEncoder().encode(String(v));
+      const bytes = toBytes(v);
       if (opts && opts.range && typeof opts.range.offset === "number") {
         const slice = bytes.subarray(opts.range.offset, opts.range.offset + opts.range.length);
         return { body: slice, size: slice.byteLength, httpEtag: `"etag-${bytes.byteLength}"` };
@@ -51,6 +53,7 @@ export function fixture(extraEnv = {}) {
     },
     R2_EPHEMERAL: makeBucket("eph"),
     R2_CONTRIBUTE: makeBucket("con"),
+    R2_QUARANTINE: makeBucket("qua"),
     R2_MODELS: makeBucket("mod"),
     ...extraEnv,
   };
@@ -58,12 +61,13 @@ export function fixture(extraEnv = {}) {
     const method = opts.method || (data !== undefined ? "POST" : "GET");
     const extraHeaders = opts.headers || {};
     const isForm = typeof FormData !== "undefined" && data instanceof FormData;
+    const isRaw = data instanceof Uint8Array || data instanceof ArrayBuffer;
     const reqHeaders = {
-      ...(isForm ? {} : { "Content-Type": "application/json" }),
+      ...(isForm || isRaw ? {} : { "Content-Type": "application/json" }),
       ...(token ? { Authorization: "Bearer " + token } : {}),
       ...extraHeaders,
     };
-    const body = data === undefined ? undefined : isForm ? data : JSON.stringify(data);
+    const body = data === undefined ? undefined : isForm || isRaw ? data : JSON.stringify(data);
     return worker.fetch(new Request("https://yiddish.tripleu.org/api/v1/" + route, { method, headers: reqHeaders, body }), env, opts.ctx);
   };
   const sign = text => createHmac("sha256", secret).update(text).digest("hex");

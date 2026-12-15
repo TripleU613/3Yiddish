@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { fixture } from "./fixture.mjs";
 import { applyZeroHarmWatermark, deriveWatermarkBits, scoreWatermarkMatch } from "./src/watermark.mjs";
 
@@ -774,4 +775,193 @@ test("JTech-gated local model download enforces auth, trust level, pause, 30d ca
     assert.equal((await f.call("models/latest", undefined, u.token)).status, 200);
   }
   assert.equal((await f.call("models/latest", undefined, u.token)).status, 429);
+});
+
+test("Agent Admin API: X-Admin-Key auth, overview/users/jobs, native R2 ZIP upload/download/reject, and HMAC-signed webhooks", async () => {
+  const adminSecret = "adm_secret_test_key_0123456789abcdef0123456789abcdef";
+  const webhooks = [];
+  const pending = [];
+  const ctx = { waitUntil: p => pending.push(p) };
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    ADMIN_JTECH_USER_IDS: "43",
+    ADMIN_API_SECRET: adminSecret,
+    EPHEMERAL_FETCH_SECRET: "eph_sign_secret_0123456789abcdef",
+    ADMIN_WEBHOOK_URL: "https://agent.example.test/hooks/3yiddish",
+    WEBHOOK_DISPATCH: async req => {
+      webhooks.push(req);
+      return { status: 200 };
+    },
+  });
+  await f.env.R2_MODELS.put("v4/yiddish-frontier-v4-q4_k_m.gguf", new Uint8Array([1, 2, 3, 4, 5, 6]));
+
+  const owner = await f.signIn("desktop", { external_id: "43", username: "OwnerAdmin", trust_level: "4" });
+  const regular = await f.signIn("cli", { external_id: "88", username: "HeimishUser", trust_level: "1" });
+  const agentHdrs = { "X-Admin-Key": adminSecret, "X-Admin-Actor": "agent:ops-bot" };
+
+  // Auth boundaries: anon -> 401, wrong key -> 401, non-admin JTech token even WITH X-Admin-Key -> 403!
+  assert.equal((await f.call("admin/overview")).status, 401);
+  assert.equal((await f.call("admin/overview", undefined, undefined, { headers: { "X-Admin-Key": "wrong_key" } })).status, 401);
+  assert.equal((await f.call("admin/overview", undefined, regular.token, { headers: agentHdrs })).status, 403);
+  // Owner token WITHOUT CF Access or X-Admin-Key -> still 403
+  assert.equal((await f.call("admin/overview", undefined, owner.token)).status, 403);
+
+  // Headless agent with X-Admin-Key -> 200 overview!
+  const ovRes = await f.call("admin/overview", undefined, undefined, { headers: agentHdrs });
+  assert.equal(ovRes.status, 200);
+  const ov = await ovRes.json();
+  assert.equal(ov.users.total, 2);
+  assert.equal(ov.ops.webhook_configured, true);
+  assert.equal(ov.ops.webhook_target, "https://agent.example.test/...");
+  assert.equal(ov.ops.r2_contribute_bound, true);
+  assert.equal(ov.ops.r2_quarantine_bound, true);
+
+  // User search + single-user dossier
+  const search = await (await f.call("admin/users?q=heimish", undefined, undefined, { headers: agentHdrs })).json();
+  assert.equal(search.users.length, 1);
+  assert.equal(search.users[0].jtech_user_id, 88);
+  const dossier = await (await f.call("admin/users/88", undefined, undefined, { headers: agentHdrs })).json();
+  assert.equal(dossier.user.balance_credits, 150);
+  assert.ok(dossier.ledger.length >= 1);
+
+  // Native HMAC-signed ZIP upload directly to R2_QUARANTINE (ZERO S3 keys needed!)
+  const zipBytes = new Uint8Array([80, 75, 3, 4, 10, 20, 30, 40]);
+  const upUrlRes = await f.call("contribute/upload-url", { filename: "shiurim.zip", bytes: zipBytes.byteLength, user_note: "Clean audio" }, regular.token);
+  assert.equal(upUrlRes.status, 200);
+  const upUrlBody = await upUrlRes.json();
+  assert.ok(upUrlBody.upload_url.startsWith("https://yiddish.tripleu.org/api/v1/contribute/upload/"));
+  const putRoute = upUrlBody.upload_url.replace("https://yiddish.tripleu.org/api/v1/", "");
+
+  // Wrong byte length or tampered sig fails closed
+  assert.equal((await f.call(putRoute.replace("sig=", "sig=00"), zipBytes, undefined, { method: "PUT" })).status, 403);
+  assert.equal((await f.call(putRoute, zipBytes.slice(0, 4), undefined, { method: "PUT" })).status, 400);
+
+  // Valid PUT streams archive into R2_QUARANTINE
+  assert.equal((await f.call(putRoute, zipBytes, undefined, { method: "PUT", headers: { "Content-Type": "application/zip" } })).status, 200);
+
+  // Finalize marks status='review' and fires HMAC-signed upload.finalized webhook!
+  assert.equal((await f.call("contribute/finalize", { submission_id: upUrlBody.submission_id }, regular.token, { ctx })).status, 200);
+  await Promise.all(pending.splice(0));
+  assert.equal(webhooks.length, 1);
+  assert.equal(webhooks[0].event, "upload.finalized");
+  assert.equal(webhooks[0].payload.data.submission_id, upUrlBody.submission_id);
+  const ts = webhooks[0].headers["X-3Yiddish-Timestamp"];
+  const expectedSig = "sha256=" + createHmac("sha256", adminSecret).update(`${ts}.${webhooks[0].body}`).digest("hex");
+  assert.equal(webhooks[0].headers["X-3Yiddish-Signature"], expectedSig);
+
+  // Agent inspects submission detail and downloads exact ZIP bytes straight from R2_QUARANTINE
+  const detail = await (await f.call(`admin/uploads/${upUrlBody.submission_id}`, undefined, undefined, { headers: agentHdrs })).json();
+  assert.equal(detail.upload.r2_present, true);
+  assert.equal(detail.upload.filename, "shiurim.zip");
+  const dlZip = await f.call(`admin/uploads/${upUrlBody.submission_id}/download`, undefined, undefined, { headers: agentHdrs });
+  assert.equal(dlZip.status, 200);
+  assert.deepEqual(new Uint8Array(await dlZip.arrayBuffer()), zipBytes);
+
+  // Rejecting purges the ZIP from R2_QUARANTINE by default
+  assert.equal((await f.call(`admin/uploads/${upUrlBody.submission_id}/reject`, { reason: "test_reject" }, undefined, { headers: agentHdrs })).status, 200);
+  assert.equal((await f.call(`admin/uploads/${upUrlBody.submission_id}/download`, undefined, undefined, { headers: agentHdrs })).status, 404);
+
+  // Model download also emits model.downloaded webhook
+  assert.equal((await f.call("models/latest", undefined, regular.token, { ctx })).status, 200);
+  await Promise.all(pending.splice(0));
+  assert.ok(webhooks.some(w => w.event === "model.downloaded" && w.payload.data.jtech_username === "HeimishUser"));
+
+  // Ops update can switch webhook URL to Discord format + test webhook fires formatted embed!
+  assert.equal(
+    (await f.call("admin/ops", {
+      admin_webhook_url: "https://discord.com/api/webhooks/123456/token-abc",
+      model_downloads_paused: true,
+      model_download_min_tl: 2,
+    }, undefined, { headers: agentHdrs })).status,
+    200
+  );
+  const testWh = await (await f.call("admin/webhooks/test", {}, undefined, { headers: agentHdrs })).json();
+  assert.equal(testWh.sent, true);
+  const lastWh = webhooks[webhooks.length - 1];
+  assert.equal(lastWh.event, "admin.test");
+  assert.ok(typeof lastWh.payload.content === "string" && Array.isArray(lastWh.payload.embeds));
+
+  // Verify audit log captured headless actor tag
+  const logs = await (await f.call("admin/audit-log", undefined, undefined, { headers: agentHdrs })).json();
+  assert.ok(logs.entries.some(e => e.action === "reject_zip" && JSON.parse(e.detail_json).actor === "agent:ops-bot"));
+});
+
+test("Agent media review for opt-in clips: Hot Pod capture, audio stream, seed, approve/seal, canary, and reject cleanup", async () => {
+  const adminSecret = "adm_secret_clips_key_0123456789abcdef0123456789abcd";
+  const webhooks = [];
+  const pending = [];
+  const ctx = { waitUntil: p => pending.push(p) };
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    ADMIN_JTECH_USER_IDS: "43",
+    ADMIN_API_SECRET: adminSecret,
+    POD_INFERENCE_URL: "https://pod.example.test",
+    POD_API_KEY: "pod-secret",
+    POD_DISPATCH: async () => ({
+      status: "COMPLETED",
+      output: { text: "שלום עליכם", audio_ms: 60000, words: [] },
+    }),
+    ADMIN_WEBHOOK_URL: "https://agent.example.test/hooks/clips",
+    WEBHOOK_DISPATCH: async req => {
+      webhooks.push(req);
+      return { status: 200 };
+    },
+  });
+  const agentHdrs = { "X-Admin-Key": adminSecret, "X-Admin-Actor": "agent:qa" };
+  const u = await f.signIn("desktop", { external_id: "77", username: "Speaker", trust_level: "1" });
+  await f.call("account/preferences", { consent_model_sharing: true }, u.token, { method: "PATCH" });
+
+  // Hot Pod fast-path recording with opt-in sharing stores WAV in R2_CONTRIBUTE + fires clip.shared webhook!
+  const wavBytes = new Uint8Array(64).fill(7);
+  const fd = new FormData();
+  fd.set("mode", "stt");
+  fd.set("duration_ms", "60000");
+  fd.set("file", new Blob([wavBytes], { type: "audio/wav" }), "note.wav");
+  const stt = await f.call("transcribe", fd, u.token, { ctx });
+  assert.equal(stt.status, 200);
+  await Promise.all(pending.splice(0));
+  const sharedWh = webhooks.find(w => w.event === "clip.shared");
+  assert.ok(sharedWh);
+  const clipId = sharedWh.payload.data.clip_id;
+
+  // Agent lists clips, inspects detail, and streams exact audio from R2_CONTRIBUTE
+  const listed = await (await f.call("admin/clips?status=open", undefined, undefined, { headers: agentHdrs })).json();
+  assert.equal(listed.clips.length, 1);
+  assert.equal(listed.clips[0].clip_id, clipId);
+  const clipDetail = await (await f.call(`admin/clips/${clipId}`, undefined, undefined, { headers: agentHdrs })).json();
+  assert.equal(clipDetail.clip.draft_text, "שלום עליכם");
+  const audioRes = await f.call(`admin/clips/${clipId}/audio`, undefined, undefined, { headers: agentHdrs });
+  assert.equal(audioRes.status, 200);
+  assert.deepEqual(new Uint8Array(await audioRes.arrayBuffer()), wavBytes);
+
+  // Agent approves + seals clip into benchmark + grants +25 bonus credits to speaker
+  const rev = await (await f.call(`admin/clips/${clipId}/review`, {
+    action: "approve",
+    gold_text: "שלום עליכם רבי",
+    seal_slice: "conversational",
+    acceptable_variants: ["שלום עליכם"],
+    reward_credits: 25,
+  }, undefined, { headers: agentHdrs })).json();
+  assert.equal(rev.status, "sealed");
+  assert.equal(rev.bonus_balance_after, 167); // 150 - 10 + 2 cashback + 25 bonus
+
+  // Agent seeds a fresh canary clip directly via multipart upload, then rejects a second seeded clip (purging R2)
+  const seedFd = new FormData();
+  seedFd.set("file", new Blob([new Uint8Array(64).fill(9)], { type: "audio/wav" }), "canary.wav");
+  seedFd.set("draft_text", "גוט מארגן");
+  seedFd.set("is_canary", "1");
+  seedFd.set("canary_gold_text", "גוט מארגן");
+  const seeded = await f.call("admin/clips/seed", seedFd, undefined, { headers: agentHdrs });
+  assert.equal(seeded.status, 201);
+  const seededBody = await seeded.json();
+  assert.equal(seededBody.is_canary, true);
+
+  // Rejecting removes audio from R2_CONTRIBUTE
+  assert.equal((await f.call(`admin/clips/${seededBody.clip_id}/review`, { action: "reject", reason: "noisy" }, undefined, { headers: agentHdrs })).status, 200);
+  assert.equal((await f.call(`admin/clips/${seededBody.clip_id}/audio`, undefined, undefined, { headers: agentHdrs })).status, 404);
+
+  // Jobs metadata endpoint lists the completed job cleanly
+  const jobsRes = await (await f.call("admin/jobs?user_id=77", undefined, undefined, { headers: agentHdrs })).json();
+  assert.equal(jobsRes.jobs.length, 1);
+  assert.equal(jobsRes.jobs[0].status, "completed");
 });
