@@ -215,7 +215,7 @@ jobs:
           test "v$(grep -m1 '^version' apps/Cargo.toml | cut -d'"' -f2)" = "${GITHUB_REF_NAME}"
           test "v$(grep -m1 '^version' crates/client/Cargo.toml | cut -d'"' -f2)" = "${GITHUB_REF_NAME}"
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config librsvg2-bin file
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config librsvg2-bin file desktop-file-utils
       - run: rustup toolchain install 1.98.0 --profile minimal && rustup default 1.98.0
       - name: Build Slint desktop app
         run: cargo build --release --locked --manifest-path apps/Cargo.toml --bin 3yiddish
@@ -254,7 +254,7 @@ jobs:
           Comment=Yiddish speech-to-text, live captions and translation
           Exec=3yiddish
           Icon=3yiddish
-          Categories=AudioVideo;Audio;Utility;
+          Categories=AudioVideo;Audio;
           Terminal=false
           EOF
           rsvg-convert -w 256 -h 256 apps/ui/icons/launcher.svg -o AppDir/3yiddish.png
