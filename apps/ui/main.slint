@@ -90,6 +90,21 @@ component SkeletonDialog inherits VerticalLayout {
     if root.kind == "detail": SkeletonBar { height: 46px; border-radius: 14px; delay: 4; }
 }
 
+component ThinkingBubble inherits Rectangle {
+    width: 73px; height: 44px;
+    background: Theme.tile; border-radius: 18px; border-bottom-left-radius: 6px;
+    border-width: 1px; border-color: Theme.line.transparentize(0.45);
+    accessible-role: progress-indicator;
+    for dot in 3: Rectangle {
+        private property <float> hop: pow(max(0, sin(animation-tick() / 3ms * 1deg - dot * 65deg)), 2);
+        width: 7px; height: 7px; border-radius: 3.5px;
+        x: 20px + dot * 13px;
+        y: (parent.height - self.height) / 2 - 4px * self.hop;
+        background: Theme.accent;
+        opacity: 0.40 + 0.60 * self.hop;
+    }
+}
+
 component SheetHandle inherits Rectangle {
     height: 10px;
     Rectangle {
@@ -1123,6 +1138,34 @@ export component AppWindow inherits Window {
     callback notify(string, bool);
     callback dismiss-notice(int);
     in property <[Message]> messages;
+    in property <bool> has-outgoing;
+    in property <Message> outgoing;
+    in property <int> reply-pulse;
+    private property <duration> outgoing-started;
+    private property <bool> outgoing-animating;
+    private property <duration> reply-started;
+    private property <bool> reply-animating;
+    changed has-outgoing => {
+        if self.has-outgoing {
+            self.outgoing-started = animation-tick();
+            self.outgoing-animating = true;
+        } else {
+            self.outgoing-animating = false;
+        }
+    }
+    changed reply-pulse => {
+        self.reply-started = animation-tick();
+        self.reply-animating = true;
+    }
+    changed session-index => { self.reply-animating = false; }
+    Timer { interval: 320ms; running: root.outgoing-animating; triggered => { root.outgoing-animating = false; } }
+    Timer { interval: 260ms; running: root.reply-animating; triggered => { root.reply-animating = false; } }
+    private property <float> out-t: root.outgoing-animating ? clamp((animation-tick() - root.outgoing-started) / 180ms, 0, 1) : 1;
+    private property <float> out-ease: 1 - (1 - self.out-t) * (1 - self.out-t) * (1 - self.out-t);
+    private property <float> think-t: root.outgoing-animating ? clamp((animation-tick() - root.outgoing-started - 90ms) / 180ms, 0, 1) : 1;
+    private property <float> think-ease: 1 - (1 - self.think-t) * (1 - self.think-t) * (1 - self.think-t);
+    private property <float> reply-t: root.reply-animating ? clamp((animation-tick() - root.reply-started) / 220ms, 0, 1) : 1;
+    private property <float> reply-ease: 1 - (1 - self.reply-t) * (1 - self.reply-t) * (1 - self.reply-t);
     in property <bool> jump;
     private property <bool> live-home;
     private property <bool> jump-live;
@@ -1475,7 +1518,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 if Takes.active: TakeView { }
-                if !Takes.active && (root.messages.length > 0 || root.preview != "" || (root.processing && root.waiting-for-reply)) && !root.live: conversation := HistoryPane {
+                if !Takes.active && (root.messages.length > 0 || root.has-outgoing || root.preview != "" || (root.processing && root.waiting-for-reply)) && !root.live: conversation := HistoryPane {
                     jump: root.jump; page: root.history-page; remember: true; distance <=> root.history-distance;
                     row-height: text-line.preferred-height;
                     text-line := Text { visible: false; text: "א"; font-family: root.face("א"); font-size: root.reading-size; }
@@ -1484,14 +1527,20 @@ export component AppWindow inherits Window {
                         alignment: end;
                         padding-left: root.narrow ? 8px : 10px; padding-right: root.narrow ? 8px : 10px;
                         padding-top: 12px; padding-bottom: 8px; spacing: 10px;
-                        for msg[i] in root.messages: VerticalLayout {
+                        for msg[i] in root.messages: item := VerticalLayout {
                             private property <int> source: msg.mine ? i : i - 1;
                             private property <bool> available: source >= 0 && root.messages[source].mine;
                             private property <bool> voice: available && root.messages[source].cached && root.messages[source].note.duration == "";
                             private property <bool> retryable: available && (!root.messages[source].audio || root.messages[source].cached);
                             private property <bool> reveal: root.ready && root.file == "" && root.touched == i;
-                            HorizontalLayout {
-                                if msg.mine: Rectangle { horizontal-stretch: 1; min-width: 24px; }
+                            private property <bool> fresh-reply: root.reply-animating && !msg.mine && i == root.messages.length - 1;
+                            Rectangle {
+                                height: msg-row.preferred-height;
+                                msg-row := HorizontalLayout {
+                                    x: 0px; y: item.fresh-reply ? 12px * (1 - root.reply-ease) : 0px;
+                                    width: parent.width; height: parent.height;
+                                    opacity: item.fresh-reply ? root.reply-ease : 1;
+                                    if msg.mine: Rectangle { horizontal-stretch: 1; min-width: 24px; }
                                 message-box := Rectangle {
                                     private property <bool> active-note: self.audio-row && Transport.playing && root.playing-message == i;
                                     private property <length> top: self.absolute-position.y - stage.absolute-position.y;
@@ -1526,7 +1575,7 @@ export component AppWindow inherits Window {
                                             text: message-box.caption ? msg.body : "";
                                             height: message-box.caption ? self.preferred-height : 0px;
                                             font-family: root.face(msg.body); wrap: word-wrap;
-                                            color: msg.mine ? Theme.page : message-box.pickable ? transparent : Theme.text;
+                                            color: msg.mine ? (message-box.audio-row ? Theme.text : Theme.page) : message-box.pickable ? transparent : Theme.text;
                                             font-size: msg.mine ? 16px : root.reading-size;
                                         }
                                     }
@@ -1614,10 +1663,11 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if !msg.mine: Rectangle { horizontal-stretch: 1; }
+                                    if !msg.mine: Rectangle { horizontal-stretch: 1; }
+                                }
                             }
                             Rectangle {
-                                height: parent.reveal ? 44px : 0px;
+                                height: item.reveal ? 44px : 0px;
                                 clip: true;
                                 private property <bool> shown: parent.reveal;
                                 private property <bool> has-voice: parent.voice;
@@ -1651,35 +1701,86 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                        if root.has-outgoing: Rectangle {
+                            height: out-row.preferred-height;
+                            out-row := HorizontalLayout {
+                                x: 0px; y: 12px * (1 - root.out-ease);
+                                width: parent.width; height: parent.height;
+                                opacity: root.out-ease;
+                                Rectangle { horizontal-stretch: 1; min-width: 24px; }
+                                outgoing-box := Rectangle {
+                                    private property <bool> note: root.outgoing.cached && root.outgoing.note.duration != "";
+                                    private property <bool> audio-row: root.document && self.note;
+                                    private property <bool> rtl: root.rtl(root.outgoing.body);
+                                    private property <bool> caption: !self.note || root.mode == "Chat" || root.outgoing.body != "Recording.wav";
+                                    private property <length> inset: 14px;
+                                    background: self.audio-row ? Theme.surface : Theme.accent;
+                                    border-width: self.audio-row ? 1px : 0px;
+                                    border-color: Theme.line;
+                                    border-radius: 18px;
+                                    border-bottom-right-radius: self.audio-row ? 18px : 6px;
+                                    preferred-width: self.note ? min(stage.width * 0.9, 416px) : min(stage.width * (root.narrow ? 0.84 : 0.75), 760px, out-bubble.preferred-width + 34px);
+                                    horizontal-stretch: 0;
+                                    HorizontalLayout {
+                                        padding-left: outgoing-box.inset; padding-right: outgoing-box.inset;
+                                        padding-top: outgoing-box.audio-row ? 68px : outgoing-box.note ? 54px : 12px;
+                                        padding-bottom: outgoing-box.caption ? 12px : 0px;
+                                        out-bubble := Text {
+                                            horizontal-alignment: outgoing-box.rtl ? right : left;
+                                            text: outgoing-box.caption ? root.outgoing.body : "";
+                                            height: outgoing-box.caption ? self.preferred-height : 0px;
+                                            font-family: root.face(root.outgoing.body); wrap: word-wrap;
+                                            color: outgoing-box.audio-row ? Theme.text : Theme.page; font-size: 16px;
+                                        }
+                                    }
+                                    if self.note: HorizontalLayout {
+                                        y: outgoing-box.audio-row ? 7px : 0px; height: 54px; width: parent.width;
+                                        padding-left: outgoing-box.audio-row ? 12px : 5px; spacing: 11px; padding-right: 14px; padding-top: 5px; padding-bottom: 5px;
+                                        Chip { active: false; art: @image-url("icons/desktop/play.svg"); tint: Theme.page; fill: Theme.accent; }
+                                        VoiceWave {
+                                            note: root.outgoing.note; fill: outgoing-box.audio-row ? Theme.surface : Theme.accent; ink: outgoing-box.audio-row ? Theme.accent : Theme.page;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if root.busy && root.preview != "": HorizontalLayout {
                             Rectangle {
                                 background: Theme.tile; border-radius: 18px; border-bottom-left-radius: 6px;
                                 border-width: 1px; border-color: Theme.line.transparentize(0.45);
-                                preferred-width: min(stage.width * (root.narrow ? 0.84 : 0.75), 760px, partial.preferred-width + 34px);
+                                preferred-width: min(stage.width * (root.narrow ? 0.84 : 0.75), 760px, partial.preferred-width + 52px);
                                 horizontal-stretch: 0;
                                 HorizontalLayout {
-                                    padding: 14px;
-                                    partial := Text { text: root.preview; font-family: root.face(root.preview); wrap: word-wrap; color: Theme.accent; font-size: root.reading-size; }
+                                    padding: 14px; spacing: 10px;
+                                    private property <bool> is-rtl: root.rtl(root.preview);
+                                    if self.is-rtl: Rectangle {
+                                        width: 8px;
+                                        Rectangle {
+                                            width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent;
+                                            opacity: 0.35 + 0.65 * (0.5 + 0.5 * sin(animation-tick() / 3ms * 1deg));
+                                        }
+                                    }
+                                    partial := Text { horizontal-stretch: 1; horizontal-alignment: parent.is-rtl ? right : left; text: root.preview; font-family: root.face(root.preview); wrap: word-wrap; color: Theme.text; font-size: root.reading-size; }
+                                    if !self.is-rtl: Rectangle {
+                                        width: 8px;
+                                        Rectangle {
+                                            width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent;
+                                            opacity: 0.35 + 0.65 * (0.5 + 0.5 * sin(animation-tick() / 3ms * 1deg));
+                                        }
+                                    }
                                 }
                             }
                             Rectangle { horizontal-stretch: 1; min-width: 24px; }
                         }
-                        if root.processing && root.waiting-for-reply && root.preview == "": HorizontalLayout {
-                            Rectangle {
-                                background: Theme.tile; border-radius: 18px; border-bottom-left-radius: 6px;
-                                border-width: 1px; border-color: Theme.line.transparentize(0.45);
-                                width: min(stage.width * (root.narrow ? 0.76 : 0.52), 340px);
-                                height: 78px;
-                                accessible-role: progress-indicator;
-                                accessible-label: root.activity == "" ? "Working" : root.activity;
-                                VerticalLayout {
-                                    padding: 14px; spacing: 9px; alignment: center;
-                                    SkeletonLine { ratio: 0.88; }
-                                    SkeletonLine { ratio: 0.72; delay: 0.9; }
-                                    SkeletonLine { ratio: 0.44; delay: 1.8; }
-                                }
+                        if root.processing && root.waiting-for-reply && root.preview == "": Rectangle {
+                            height: 44px;
+                            HorizontalLayout {
+                                x: 0px; y: 10px * (1 - root.think-ease);
+                                width: parent.width; height: parent.height;
+                                opacity: root.think-ease;
+                                ThinkingBubble { accessible-label: root.activity == "" ? "Working" : root.activity; }
+                                Rectangle { horizontal-stretch: 1; min-width: 24px; }
                             }
-                            Rectangle { horizontal-stretch: 1; min-width: 24px; }
                         }
                     }
                 }
@@ -1818,7 +1919,7 @@ export component AppWindow inherits Window {
                     private property <int> elapsed: max(0, floor((animation-tick() - self.started) / 1s));
                     private property <int> seconds: mod(self.elapsed, 60);
                     Image {
-                        width: clamp(composer.width - (root.can-cancel-transcription || root.finishing-live ? 222px : 168px), 36px, 90px); height: 48px;
+                        width: self.source.width > 0 ? clamp(composer.width - (root.can-cancel-transcription || root.finishing-live ? 222px : 168px), 36px, 90px) : 0px; height: 48px;
                         image-fit: contain;
                         source: root.ribbon(mod(root.tick,60),Theme.page,Theme.accent,Theme.icon);
                     }
@@ -1846,7 +1947,7 @@ export component AppWindow inherits Window {
                 private property <length> voice-width: compact ? 88px : 148px;
                 private property <length> trailing: voice-width + (root.send ? 44px : 0px) + 6px;
                 private property <length> editor-height: self.expanded ? clamp(input.preferred-height + 18px, 44px, max(46px,min(126px,keys.height * 0.25))) : 0px;
-                height: self.visible ? (self.expanded ? self.editor-height + 24px : root.narrow ? 69px : 82px) : 0px;
+                height: self.visible ? (self.expanded ? self.editor-height + 24px : root.narrow ? 68px : 72px) : 0px;
                 if self.expanded: Rectangle {
                     x: 50px; width: parent.width - 50px; y: 2px; height: composer.editor-height + 10px;
                     border-color: input.has-focus ? Theme.accent.transparentize(0.42) : Theme.line; border-width: 1px; border-radius: 27px;

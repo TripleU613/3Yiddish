@@ -95,7 +95,9 @@ pub fn bind(ui: &AppWindow) -> impl FnMut(&AppWindow) + use<> {
         }
         let (cols, rows) = (u.get_columns(), u.get_rows());
         let phone = u.get_phone_layout();
-        let quiet = u.get_messages().row_count() > 0 || u.global::<super::Takes>().get_active();
+        let quiet = u.get_messages().row_count() > 0
+            || u.get_has_outgoing()
+            || u.global::<super::Takes>().get_active();
         let (base, ink, warm) = (u.get_page_color(), u.get_ink_color(), u.get_warm_color());
         let scale = u.window().scale_factor().clamp(1., 4.);
         let frame = (cols, rows, phone, quiet, base, ink, warm, scale);

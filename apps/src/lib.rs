@@ -304,6 +304,7 @@ struct State {
     sessions: Vec<Session>,
     index: usize,
     pending_word: Option<correction::Change>,
+    pending_draft: Option<SharedString>,
     edit: usize,
     export_target: exports::Target,
     clip: Option<client::Clip>,
@@ -797,12 +798,38 @@ impl State {
         self.apply(u, result)
     }
 
+    fn begin_outgoing(&mut self, u: &AppWindow, message: Message, draft: Option<SharedString>) {
+        self.pending_draft = draft;
+        if self.pending_draft.is_some() {
+            u.set_draft("".into());
+        }
+        u.set_outgoing(message);
+        u.set_has_outgoing(true);
+        u.set_history_distance(0.0);
+        u.set_jump(!u.get_jump());
+    }
+
+    fn clear_pending(&mut self, u: &AppWindow) {
+        self.pending_draft = None;
+        u.set_has_outgoing(false);
+        u.set_outgoing(Message::default());
+    }
+
+    fn restore_pending(&mut self, u: &AppWindow) {
+        u.set_has_outgoing(false);
+        u.set_outgoing(Message::default());
+        if let Some(draft) = self.pending_draft.take() {
+            u.set_draft(draft);
+        }
+    }
+
     fn cancel_transcription(&mut self, u: &AppWindow) {
         let Some(mut active) = self.transcription.take() else {
             return;
         };
         let hosted_id = active.hosted_id.take();
         drop(active);
+        self.restore_pending(u);
         self.feed = Default::default();
         self.preview.clear();
         u.set_preview("".into());
@@ -894,6 +921,7 @@ impl State {
             u.set_upload_status("".into());
         }
         if let Err(error) = &event {
+            self.restore_pending(u);
             if error.is::<client::SessionExpired>() && self.balance.expired(u) {
                 return Ok(());
             }
@@ -1053,6 +1081,7 @@ impl State {
                 let text = match client::field(&value, "text") {
                     Ok(text) => text.to_owned(),
                     Err(e) => {
+                        self.restore_pending(u);
                         self.batch_failed(u);
                         return Err(e);
                     }
@@ -1117,7 +1146,13 @@ impl State {
                 );
             }
             Update::Chat(chat, value, input, spoken) => {
-                let out = client::answer(&value)?.to_owned();
+                let out = match client::answer(&value) {
+                    Ok(out) => out.to_owned(),
+                    Err(e) => {
+                        self.restore_pending(u);
+                        return Err(e);
+                    }
+                };
                 let session = self.current();
                 session.chat = chat;
                 session.last_chat = Some(value);
@@ -1420,6 +1455,7 @@ impl State {
                 );
             }
             Update::Reply(input, out, audio, operation) => {
+                self.clear_pending(u);
                 let s = self.current();
                 s.messages.push(Message {
                     private_note: audio && s.private_note,
@@ -1458,6 +1494,7 @@ impl State {
                 } else {
                     u.set_draft("".into())
                 }
+                u.set_reply_pulse(u.get_reply_pulse().wrapping_add(1));
                 self.refresh(u);
             }
             Update::Draft(text) => {
@@ -2862,7 +2899,8 @@ impl State {
             "Send" => {
                 self.feed = Default::default();
                 let local = self.local.clone().with_previews(self.feed.clone());
-                let text = visible_draft(u).trim().to_string();
+                let raw_draft = visible_draft(u);
+                let text = raw_draft.trim().to_string();
                 let private_note = self.current().private_note;
                 let audio = self.current().file.clone();
                 if audio.is_none() && text.is_empty() {
@@ -2883,6 +2921,27 @@ impl State {
                     let model = session.model.clone();
                     self.player = None;
                     close(u);
+                    let outgoing = if let Some((name, data)) = &audio {
+                        let note = audio::note(data).unwrap_or_default();
+                        Message {
+                            private_note,
+                            cached: !note.duration.is_empty(),
+                            note,
+                            mine: true,
+                            body: name.as_str().into(),
+                            audio: true,
+                            operation: Operation::Chat.label().into(),
+                            ..Default::default()
+                        }
+                    } else {
+                        Message {
+                            mine: true,
+                            body: text.as_str().into(),
+                            operation: Operation::Chat.label().into(),
+                            ..Default::default()
+                        }
+                    };
+                    self.begin_outgoing(u, outgoing, audio.is_none().then_some(raw_draft));
                     self.response_job(u, "Thinking", async move {
                         let spoken = audio.is_some();
                         let input = if spoken {
@@ -2921,6 +2980,18 @@ impl State {
                     let helper = engine::companion().ok();
                     let (tx, rx) = mpsc::channel();
                     let hosted_id = service.is_some().then_some(rx);
+                    let note = audio::note(&data).unwrap_or_default();
+                    let outgoing = Message {
+                        private_note,
+                        cached: !note.duration.is_empty(),
+                        note,
+                        mine: true,
+                        body: name.as_str().into(),
+                        audio: true,
+                        operation: operation.label().into(),
+                        ..Default::default()
+                    };
+                    self.begin_outgoing(u, outgoing, None);
                     self.start_transcription(u, hosted_id, async move {
                         let v = if let Some(h) = service {
                             h.with_job_notice(tx)
@@ -2936,6 +3007,13 @@ impl State {
                     });
                     return Ok(());
                 }
+                let outgoing = Message {
+                    mine: true,
+                    body: text.as_str().into(),
+                    operation: operation.label().into(),
+                    ..Default::default()
+                };
+                self.begin_outgoing(u, outgoing, Some(raw_draft));
                 self.response_job(u, "Translating", async move {
                     let out = if let Some(h) = service {
                         client::field(&h.translate(dir, &text).await?, "text")?.to_owned()
@@ -3165,6 +3243,7 @@ fn initial_state(tx: mpsc::Sender<Result<Update>>) -> Result<State> {
         sessions: vec![Session::default()],
         index: 0,
         pending_word: None,
+        pending_draft: None,
         edit: 0,
         export_target: Default::default(),
         clip: None,
@@ -3758,6 +3837,68 @@ fn hosted_dialogs_preserve_unsent_input() -> Result<()> {
     state.command(&u, "English to Yiddish")?;
     state.command(&u, "Local")?;
     assert_eq!(u.get_mode(), "English to Yiddish");
+    // Outgoing bubble shows immediately on send, restores draft on failure, and clears on reply.
+    let before_count = u.get_messages().row_count();
+    let before_pulse = u.get_reply_pulse();
+    u.set_draft("שלום".into());
+    state.begin_outgoing(
+        &u,
+        Message {
+            mine: true,
+            body: "שלום".into(),
+            ..Default::default()
+        },
+        Some("שלום".into()),
+    );
+    assert!(u.get_has_outgoing() && u.get_outgoing().mine && u.get_outgoing().body == "שלום");
+    assert_eq!(u.get_draft(), "");
+    assert!(state.apply(&u, Err(anyhow::anyhow!("offline"))).is_err());
+    assert!(!u.get_has_outgoing());
+    assert_eq!(u.get_draft(), "שלום");
+    state.begin_outgoing(
+        &u,
+        Message {
+            mine: true,
+            body: "שלום".into(),
+            ..Default::default()
+        },
+        Some("שלום".into()),
+    );
+    state.apply(
+        &u,
+        Ok(Update::Reply(
+            "שלום".into(),
+            "Hello".into(),
+            false,
+            Operation::TextEnglish,
+        )),
+    )?;
+    assert!(!u.get_has_outgoing());
+    assert_eq!(u.get_draft(), "");
+    assert_eq!(u.get_reply_pulse(), before_pulse.wrapping_add(1));
+    assert_eq!(u.get_messages().row_count(), before_count + 2);
+    state.current().messages.truncate(before_count);
+    state.refresh(&u);
+    state.current().stage_audio(("clip.wav".into(), vec![]), true)?;
+    state.refresh(&u);
+    u.set_draft("keep note".into());
+    state.begin_outgoing(
+        &u,
+        Message {
+            mine: true,
+            body: "clip.wav".into(),
+            audio: true,
+            ..Default::default()
+        },
+        None,
+    );
+    state.start_transcription(&u, None, std::future::pending());
+    state.command(&u, "Cancel transcription")?;
+    assert!(!u.get_has_outgoing());
+    assert_eq!(state.current().file.as_ref().unwrap().0, "clip.wav");
+    assert_eq!(visible_draft(&u), "keep note");
+    state.command(&u, "Remove")?;
+    u.set_draft("".into());
     check_terminal_import(&mut state, &u, &rx)?;
     check_job_recovery(&u)?;
     panel(&u, "Credits", "", "", &["Credit history", "Account"]);
