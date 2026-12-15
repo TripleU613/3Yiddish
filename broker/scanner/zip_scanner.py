@@ -317,6 +317,7 @@ def post_result(url: str, scanner_secret: str, result: dict[str, Any]) -> int:
         headers={
             "Content-Type": "application/json",
             "X-Scanner-Token": scanner_secret,
+            "User-Agent": "3y-zip-scanner/1.0",
         },
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
@@ -326,7 +327,7 @@ def post_result(url: str, scanner_secret: str, result: dict[str, Any]) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="3Yiddish quarantine ZIP scanner")
     ap.add_argument("zip_path", type=Path)
-    ap.add_argument("--post-url", default="", help="Optional https://yiddish.tripleu.org/api/v1/internal/uploads/<id>/scan")
+    ap.add_argument("--post-url", default="", help="Optional https://3yiddish.tripleu.org/api/v1/internal/uploads/<id>/scan")
     ap.add_argument("--scanner-secret-env", default="SCANNER_SECRET")
     ap.add_argument(
         "--known-hashes",

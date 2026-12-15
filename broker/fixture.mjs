@@ -10,6 +10,7 @@ export function fixture(extraEnv = {}) {
   db.exec(readFileSync(new URL("./migrations/0002_ledger_audit.sql", import.meta.url), "utf8"));
   db.exec(readFileSync(new URL("./migrations/0003_phase1_hosted.sql", import.meta.url), "utf8"));
   db.exec(readFileSync(new URL("./migrations/0004_launch_security.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("./migrations/0005_admin_control_inbox.sql", import.meta.url), "utf8"));
   const secret = randomBytes(32).toString("hex");
   const r2Store = new Map();
   const toBytes = v =>

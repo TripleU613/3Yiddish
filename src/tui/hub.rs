@@ -44,6 +44,14 @@ pub(super) enum Action {
     Archive,
     Note,
     Upload,
+    SubmitLink,
+    SendLink,
+    Submissions,
+    Dispute,
+    SendDispute,
+    Notifications,
+    ReadAllNotifications,
+    LocalModel,
     LocalChat,
     Dictate,
     LocalEnglish,
@@ -216,8 +224,10 @@ impl Hub {
             page.body = self.summary();
             page.add("Refresh balance", Balance);
             page.add("Credit history", History);
+            page.add("Notifications", Notifications);
             page.add("Earn credits", Earn);
             page.add("Check hosted job", Job);
+            page.add("Local model", LocalModel);
             page.add("Devices", Devices);
             page.add("Hosted privacy", Privacy);
             page.add("Sign out", Logout);
@@ -262,7 +272,16 @@ impl Hub {
     fn begin(&mut self, action: Action, input: String) {
         let cancel = matches!(
             action,
-            Login | History | Balance | Privacy | Devices | Job | Clip
+            Login
+                | History
+                | Balance
+                | Privacy
+                | Devices
+                | Job
+                | Clip
+                | Notifications
+                | Submissions
+                | LocalModel
         );
         let label = match action {
             Login => "Finish signing in with JTech Forums in your browser.",
@@ -467,11 +486,63 @@ impl Hub {
             Earn => {
                 let mut p = Panel::new(
                     "Earn credits",
-                    "Correct a 30-second transcript or send a ZIP for review. Rewards depend on review.",
+                    "Correct a 30-second transcript, send a ZIP, or share a public media link for review. Rewards depend on review.",
                 );
                 p.add("Correct a clip", Clip);
                 p.add("Upload a ZIP", Archive);
+                p.add("Submit a link", SubmitLink);
+                p.add("My submissions", Submissions);
                 self.panel = Some(p)
+            }
+            SubmitLink => {
+                self.panel = Some(Panel::form(
+                    "Submit a link",
+                    "Enter a public https:// media URL (optional note after a space).",
+                    String::new(),
+                    "Send link",
+                    SendLink,
+                ));
+            }
+            SendLink => {
+                let trimmed = value.trim();
+                let (url, note) = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(u, n)| (u.to_owned(), n.trim().to_owned()))
+                    .unwrap_or_else(|| (trimmed.to_owned(), String::new()));
+                self.panel = Some(Panel::new("Earn credits", "Submitting link…"));
+                self.launch(
+                    async move {
+                        Ok(Reply::Message(
+                            connected().await?.submit_link(&url, &note).await?,
+                        ))
+                    },
+                    false,
+                );
+            }
+            Dispute => {
+                self.panel = Some(Panel::form(
+                    "Dispute submission",
+                    "Enter: <submission_id> <brief reason>",
+                    String::new(),
+                    "Send dispute",
+                    SendDispute,
+                ));
+            }
+            SendDispute => {
+                let trimmed = value.trim();
+                let (sub_id, note) = trimmed
+                    .split_once(char::is_whitespace)
+                    .context("Enter <submission_id> followed by your reason")?;
+                let sub_id = sub_id.to_owned();
+                let note = note.trim().to_owned();
+                self.panel = Some(Panel::new("Submissions", "Submitting dispute…"));
+                self.launch(
+                    async move {
+                        let st = connected().await?.dispute_submission(&sub_id, &note).await?;
+                        Ok(Reply::Message(format!("Dispute recorded ({st}).")))
+                    },
+                    false,
+                );
             }
             Job if !confirmed => {
                 self.panel = Some(
@@ -1089,9 +1160,13 @@ pub(super) fn commands(s: &Screen) -> Vec<(&'static str, Action)> {
         commands.extend([
             ("Refresh balance", Balance),
             ("Credit history", History),
+            ("Notifications", Notifications),
             ("Earn credits", Earn),
             ("Correct a clip", Clip),
             ("Upload a ZIP", Archive),
+            ("Submit a link", SubmitLink),
+            ("My submissions", Submissions),
+            ("Local model", LocalModel),
             ("Hosted job", Job),
             ("Devices", Devices),
             ("Hosted privacy", Privacy),

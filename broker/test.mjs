@@ -197,6 +197,10 @@ test("contribute consensus (+15 cr), self-review block, canary anti-farming, and
   assert.equal((await f.call("contribute/upload-url", { filename: "huge.zip", bytes: 260 * 1024 * 1024 }, r1.token)).status, 413);
   const up = await (await f.call("contribute/upload-url", { filename: "shiur.zip", bytes: 1024, user_note: "12m clean" }, r1.token)).json();
   assert.ok(up.upload_url.includes("X-Amz-Signature=") && up.upload_url.includes("3yiddish-quarantine"));
+  // Finalize fails closed before object exists in R2_QUARANTINE
+  assert.equal((await f.call("contribute/finalize", { submission_id: up.submission_id }, r1.token)).status, 400);
+  const subRow = f.db.prepare("SELECT r2_key FROM zip_submissions WHERE submission_id=?").get(up.submission_id);
+  await f.env.R2_QUARANTINE.put(subRow.r2_key, new Uint8Array([80, 75, 3, 4]));
   const fin = await (await f.call("contribute/finalize", { submission_id: up.submission_id }, r1.token)).json();
   assert.equal(fin.status, "review");
 
@@ -795,6 +799,7 @@ test("JTech-gated local model download enforces auth, trust level, pause, 30d ca
 
 test("Agent Admin API: X-Admin-Key auth, overview/users/jobs, native R2 ZIP upload/download/reject, and HMAC-signed webhooks", async () => {
   const adminSecret = "adm_secret_test_key_0123456789abcdef0123456789abcdef";
+  const webhookSecret = "wh_signing_secret_dedicated_0123456789abcdef";
   const webhooks = [];
   const pending = [];
   const ctx = { waitUntil: p => pending.push(p) };
@@ -802,6 +807,7 @@ test("Agent Admin API: X-Admin-Key auth, overview/users/jobs, native R2 ZIP uplo
     STARTER_CREDITS: "1",
     ADMIN_JTECH_USER_IDS: "43",
     ADMIN_API_SECRET: adminSecret,
+    ADMIN_WEBHOOK_SECRET: webhookSecret,
     EPHEMERAL_FETCH_SECRET: "eph_sign_secret_0123456789abcdef",
     ADMIN_WEBHOOK_URL: "https://agent.example.test/hooks/3yiddish",
     WEBHOOK_DISPATCH: async req => {
@@ -862,7 +868,7 @@ test("Agent Admin API: X-Admin-Key auth, overview/users/jobs, native R2 ZIP uplo
   assert.equal(webhooks[0].event, "upload.finalized");
   assert.equal(webhooks[0].payload.data.submission_id, upUrlBody.submission_id);
   const ts = webhooks[0].headers["X-3Yiddish-Timestamp"];
-  const expectedSig = "sha256=" + createHmac("sha256", adminSecret).update(`${ts}.${webhooks[0].body}`).digest("hex");
+  const expectedSig = "sha256=" + createHmac("sha256", webhookSecret).update(`${ts}.${webhooks[0].body}`).digest("hex");
   assert.equal(webhooks[0].headers["X-3Yiddish-Signature"], expectedSig);
 
   // Agent inspects submission detail and downloads exact ZIP bytes straight from R2_QUARANTINE
@@ -1262,7 +1268,20 @@ test("atomic claims prevent double-pay on approve/clip-review/jobs, finalize che
       attempts += 1;
       return new Response("err", { status: attempts === 1 ? 502 : 200 });
     };
-    const whRes = await dispatchAdminWebhook({ ADMIN_WEBHOOK_URL: "https://127.0.0.1:9999/hook" }, null, "admin.test", { actor: "test" }, 1700000000);
+    // SSRF guard blocks loopback, private, metadata, IPv4-mapped IPv6, and embedded-cred URLs
+    for (const bad of [
+      "http://127.0.0.1:9999/hook",
+      "https://127.0.0.1:9999/hook",
+      "https://localhost/hook",
+      "https://169.254.169.254/latest",
+      "https://10.0.0.5/hook",
+      "https://[::ffff:127.0.0.1]/hook",
+      "https://user:pass@hooks.example.test/hook",
+    ]) {
+      const blocked = await dispatchAdminWebhook({ ADMIN_WEBHOOK_URL: bad }, null, "admin.test", {}, 1700000000);
+      assert.equal(blocked.sent, false, `expected SSRF block for ${bad}`);
+    }
+    const whRes = await dispatchAdminWebhook({ ADMIN_WEBHOOK_URL: "https://hooks.example.test/retry" }, null, "admin.test", { actor: "test" }, 1700000000);
     assert.equal(whRes.sent, true);
     assert.equal(attempts, 2);
   } finally {
@@ -1456,4 +1475,264 @@ test("Link submissions, URL/ZIP dedupe, user submission status, admin inbox/expo
   assert.equal((await f.call("contribute/link", { url: "https://www.dropbox.com/scl/fi/abc/shiur.zip?rlkey=keep123&dl=1" }, u2.token)).status, 409);
   const lMega = await (await f.call("contribute/link", { url: "https://mega.nz/file/abc123#decKeyXYZ" }, u2.token)).json();
   assert.equal(lMega.normalized_url, "https://mega.nz/file/abc123#decKeyXYZ");
+});
+
+test("Owner-only dynamic config, encrypted secrets, scoped agent tokens, lockout-before-verify & IP allowlist", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { INSTALL_SH, INSTALL_PS1 } = await import("./src/installers.mjs");
+  assert.equal(INSTALL_SH, readFileSync(new URL("../install/app.sh", import.meta.url), "utf8"));
+  assert.equal(INSTALL_PS1, readFileSync(new URL("../install/app.ps1", import.meta.url), "utf8"));
+
+  const adminSecret = "adm_root_only_0123456789abcdef0123456789abcdef012345";
+  const webhooks = [];
+  const f = fixture({
+    PRIVATE_ALLOWED_JTECH_USER_IDS: "43",
+    ADMIN_JTECH_USER_IDS: "43",
+    ADMIN_API_SECRET: adminSecret,
+    WATERMARK_SECRET: "wm_kek_secret_0123456789abcdef0123456789abcdef",
+    EPHEMERAL_FETCH_SECRET: "eph_sec_0123456789abcdef",
+    WEBHOOK_DISPATCH: async req => { webhooks.push(req); return { status: 200 }; },
+  });
+  const ownerHdr = { "X-Admin-Key": adminSecret, "cf-connecting-ip": "203.0.113.10" };
+
+  // Fails closed to private_mode=true from env; non-owner blocked; /status is minimal
+  const stPriv = await (await f.call("status")).json();
+  assert.equal(stPriv.private_mode, true);
+  assert.equal("pricing" in stPriv, false);
+  const strangerCb = await f.callback("desktop", "http://127.0.0.1:49152/callback", { external_id: "99", username: "Stranger" });
+  assert.equal((await f.call(strangerCb)).status, 403);
+
+  // Full config readable & writable by owner only; flip private_mode=false + starter_credits_enabled=true live!
+  const cfgGet = await (await f.call("admin/config", undefined, undefined, { headers: ownerHdr })).json();
+  assert.equal(cfgGet.config.private_mode.value, true);
+  assert.equal(cfgGet.config.private_mode.source, "env");
+  assert.equal(
+    (await f.call("admin/config", { upload_bounty_min: 5000, upload_bounty_max: 100 }, undefined, { method: "PATCH", headers: ownerHdr })).status,
+    400
+  );
+  // Self-lockout guard on admin_allowed_ips
+  assert.equal(
+    (await f.call("admin/config", { admin_allowed_ips: "198.51.100.5" }, undefined, { method: "PATCH", headers: ownerHdr })).status,
+    400
+  );
+  assert.equal(
+    (
+      await f.call(
+        "admin/config",
+        {
+          private_mode: false,
+          starter_credits_enabled: true,
+          starter_tl0: 77,
+          site_status_banner: "Beta open!",
+          admin_webhook_url: "https://hooks.example.test/ops",
+          admin_allowed_ips: "203.0.113.10",
+        },
+        undefined,
+        { method: "PATCH", headers: ownerHdr }
+      )
+    ).status,
+    200
+  );
+  // Unlisted IP blocked from Admin API even with valid root key
+  assert.equal(
+    (await f.call("admin/overview", undefined, undefined, { headers: { "X-Admin-Key": adminSecret, "cf-connecting-ip": "198.51.100.99" } })).status,
+    403
+  );
+  // Clear allowlist and check public /status + live starter_tl0=77
+  await f.call("admin/config", { admin_allowed_ips: "" }, undefined, { method: "PATCH", headers: ownerHdr });
+  const stPub = await (await f.call("status")).json();
+  assert.equal(stPub.private_mode, false);
+  assert.equal(stPub.site_status_banner, "Beta open!");
+  assert.equal(stPub.starter_credits.tl0, 77);
+  const newUser = await f.signIn("desktop", { external_id: "99", username: "Stranger", trust_level: "0" });
+  assert.equal((await (await f.call("credits", undefined, newUser.token)).json()).balance_credits, 77);
+  // Welcome notification landed in self-hosted inbox!
+  const inbox99 = await (await f.call("notifications", undefined, newUser.token)).json();
+  assert.equal(inbox99.unread_count, 1);
+  assert.equal(inbox99.notifications[0].kind, "welcome");
+
+  // Encrypted-at-rest secrets: protected root keys rejected; ciphertext stored in D1; never echoed in GET
+  assert.equal((await f.call("admin/secrets/jtech_sso_secret", { value: "nope" }, undefined, { method: "PUT", headers: ownerHdr })).status, 400);
+  assert.equal((await f.call("admin/secrets/admin_api_secret", { value: "nope" }, undefined, { method: "PUT", headers: ownerHdr })).status, 400);
+  assert.equal(
+    (await f.call("admin/secrets/scanner_secret", { value: "enc_scanner_secret_0123456789" }, undefined, { method: "PUT", headers: ownerHdr })).status,
+    200
+  );
+  assert.equal(
+    (await f.call("admin/secrets/admin_webhook_secret", { value: "enc_webhook_secret_0123456789" }, undefined, { method: "PUT", headers: ownerHdr })).status,
+    200
+  );
+  const rawKv = f.db.prepare("SELECT value FROM system_kv WHERE key='sec:scanner_secret'").get().value;
+  assert.ok(!rawKv.includes("enc_scanner_secret"), "secret must be encrypted at rest in D1");
+  const secList = await (await f.call("admin/secrets", undefined, undefined, { headers: ownerHdr })).json();
+  assert.ok(!JSON.stringify(secList).includes("enc_scanner_secret"));
+  assert.equal(secList.secrets.find(s => s.name === "scanner_secret").source, "kv_encrypted");
+  // Webhook test uses encrypted admin_webhook_secret and logs delivery
+  await f.call("admin/webhooks/test", {}, undefined, { headers: ownerHdr });
+  assert.equal(webhooks.length, 1);
+  const wts = webhooks[0].headers["X-3Yiddish-Timestamp"];
+  assert.equal(
+    webhooks[0].headers["X-3Yiddish-Signature"],
+    "sha256=" + createHmac("sha256", "enc_webhook_secret_0123456789").update(`${wts}.${webhooks[0].body}`).digest("hex")
+  );
+  const delivs = await (await f.call("admin/webhooks/deliveries", undefined, undefined, { headers: ownerHdr })).json();
+  assert.equal(delivs.deliveries.length, 1);
+  assert.equal(delivs.deliveries[0].ok, true);
+  // Deleting admin_webhook_secret means root ADMIN_API_SECRET is NOT used to sign webhooks
+  await f.call("admin/secrets/admin_webhook_secret", undefined, undefined, { method: "DELETE", headers: ownerHdr });
+  await f.call("admin/webhooks/test", {}, undefined, { headers: ownerHdr });
+  assert.equal(webhooks[1].headers["X-3Yiddish-Signature"], undefined);
+
+  // Scoped agent token (read + triage): blocked from owner-only routes & missing scopes
+  const minted = await (
+    await f.call("admin/tokens", { label: "triage-bot", scopes: ["read", "triage"], ttl_days: 30 }, undefined, { headers: ownerHdr })
+  ).json();
+  assert.ok(minted.token.startsWith("3y_agt_"));
+  const agentHdr = { "X-Admin-Key": minted.token };
+  assert.equal((await f.call("admin/inbox", undefined, undefined, { headers: agentHdr })).status, 200);
+  assert.equal((await f.call("admin/health", undefined, undefined, { headers: agentHdr })).status, 200);
+  assert.equal((await f.call("admin/config", undefined, undefined, { headers: agentHdr })).status, 403);
+  assert.equal((await f.call("admin/config", { private_mode: true }, undefined, { method: "PATCH", headers: agentHdr })).status, 403);
+  assert.equal((await f.call("admin/secrets", undefined, undefined, { headers: agentHdr })).status, 403);
+  assert.equal((await f.call("admin/tokens", undefined, undefined, { headers: agentHdr })).status, 403);
+  assert.equal((await f.call("admin/ops", { private_mode: true }, undefined, { headers: agentHdr })).status, 403);
+  assert.equal((await f.call("admin/ops", { hosted_paused: true }, undefined, { headers: agentHdr })).status, 403);
+  assert.equal((await f.call("admin/users/99/adjust", { delta: 100 }, undefined, { headers: agentHdr })).status, 403);
+  assert.equal((await f.call("admin/users/99/notify", { title: "hi", message: "no" }, undefined, { headers: agentHdr })).status, 403);
+  assert.equal((await f.call("admin/broadcast", { title: "hi", message: "no" }, undefined, { headers: agentHdr })).status, 403);
+  assert.equal((await f.call("admin/maintenance/cleanup", {}, undefined, { headers: agentHdr })).status, 403);
+  // Revoke token -> 401
+  assert.equal((await f.call(`admin/tokens/${minted.token_id}`, undefined, undefined, { method: "DELETE", headers: ownerHdr })).status, 200);
+  assert.equal((await f.call("admin/inbox", undefined, undefined, { headers: agentHdr })).status, 401);
+
+  // Brute-force lockout checked BEFORE verifying root key (including Bearer header)
+  await f.call("admin/config", { admin_fail_per_ip_15m: 2 }, undefined, { method: "PATCH", headers: ownerHdr });
+  const bruteIp = "198.51.100.77";
+  assert.equal((await f.call("admin/overview", undefined, undefined, { headers: { Authorization: "Bearer wrong1", "cf-connecting-ip": bruteIp } })).status, 401);
+  assert.equal((await f.call("admin/overview", undefined, undefined, { headers: { Authorization: "Bearer wrong2", "cf-connecting-ip": bruteIp } })).status, 401);
+  // Even the real root key is rejected with 429 from that locked-out IP!
+  assert.equal((await f.call("admin/overview", undefined, undefined, { headers: { "X-Admin-Key": adminSecret, "cf-connecting-ip": bruteIp } })).status, 429);
+
+  // Dynamic /install-app.sh from app_releases_json
+  const fakeHash = "b".repeat(64);
+  await f.call(
+    "admin/config",
+    {
+      app_releases_json: [
+        { name: "3yiddish-app-linux-x86_64.AppImage", tag: "app-v0.8.0", os: "linux", arch: "x86_64", size: 12345, hash: fakeHash },
+      ],
+    },
+    undefined,
+    { method: "PATCH", headers: ownerHdr }
+  );
+  const { default: worker } = await import("./worker.mjs");
+  const shRes = await worker.fetch(new Request("https://3yiddish.tripleu.org/install-app.sh"), f.env);
+  assert.equal(shRes.status, 200);
+  const shText = await shRes.text();
+  assert.ok(shText.includes("app-v0.8.0") && shText.includes(fakeHash));
+  // Windows asset not listed -> strict 404
+  const psRes = await worker.fetch(new Request("https://3yiddish.tripleu.org/install-app.ps1"), f.env);
+  assert.equal(psRes.status, 404);
+
+  // Config reset reverts back to env default (private_mode=true)
+  await f.call("admin/config/reset", { keys: ["private_mode", "starter_credits_enabled"] }, undefined, { headers: ownerHdr });
+  const cfgAfter = await (await f.call("admin/config", undefined, undefined, { headers: ownerHdr })).json();
+  assert.equal(cfgAfter.config.private_mode.value, true);
+  assert.equal(cfgAfter.config.starter_credits_enabled.value, false);
+});
+
+test("Self-hosted inbox, disputes, scan guard, cleanup, diagnostics guard, rankings 404 & speech_en watermark", async () => {
+  const adminSecret = "adm_root_inbox_0123456789abcdef0123456789abcdef01234";
+  const f = fixture({
+    ADMIN_JTECH_USER_IDS: "43",
+    ADMIN_API_SECRET: adminSecret,
+    EPHEMERAL_FETCH_SECRET: "eph_sec_0123456789abcdef",
+    WATERMARK_SECRET: "wm_sec_0123456789abcdef",
+    POD_DISPATCH: async () => ({ status: "COMPLETED", output: { text: "אידיש\nEnglish:\nYiddish text", audio_ms: 3000 } }),
+  });
+  const ownerHdr = { "X-Admin-Key": adminSecret };
+  const u = await f.signIn("desktop", { external_id: "501", username: "User501", trust_level: "1" });
+
+  // No JTech PM key configured -> reject & dispute & re-approve STILL notify user in-app!
+  const link = await (await f.call("contribute/link", { url: "https://example.org/shiur.mp3" }, u.token)).json();
+  const rej = await (await f.call(`admin/uploads/${link.submission_id}/reject`, { reason: "Needs context" }, undefined, { headers: ownerHdr })).json();
+  assert.ok(rej.notification_id);
+  assert.equal(rej.pm_sent, false);
+
+  let led = await (await f.call("credits/ledger", undefined, u.token)).json();
+  assert.equal(led.unread_notifications, 1);
+
+  // User disputes rejection once; duplicate dispute -> 404
+  assert.equal((await f.call(`contribute/submissions/${link.submission_id}/dispute`, { note: "It is pure Yiddish from 2024" }, u.token)).status, 200);
+  assert.equal((await f.call(`contribute/submissions/${link.submission_id}/dispute`, { note: "second" }, u.token)).status, 404);
+  const inbox = await (await f.call("admin/inbox", undefined, undefined, { headers: ownerHdr })).json();
+  assert.equal(inbox.disputed_uploads.length, 1);
+
+  // Admin re-approves disputed submission -> user gets credits + second notification
+  const app = await (await f.call(`admin/uploads/${link.submission_id}/approve`, { credits: 200, note: "Accepted on review" }, undefined, { headers: ownerHdr })).json();
+  assert.equal(app.balance_after, 200);
+  const notifs = await (await f.call("notifications", undefined, u.token)).json();
+  assert.equal(notifs.unread_count, 2);
+  assert.equal((await f.call(`notifications/${notifs.notifications[0].id}/read`, {}, u.token)).status, 200);
+  assert.equal((await (await f.call("notifications/read-all", {}, u.token)).json()).unread_count, 0);
+
+  // Account self-export includes metadata & notifications
+  const exp = await (await f.call("account/export", undefined, u.token)).json();
+  assert.equal(exp.account.balance_credits, 200);
+  assert.equal(exp.submissions.length, 1);
+  assert.equal(exp.notifications.length, 2);
+
+  // speech_en keeps English part cleanly intact after watermark
+  const fd = new FormData();
+  fd.set("mode", "speech_en");
+  fd.set("file", new Blob([new Uint8Array(64)], { type: "audio/wav" }), "a.wav");
+  const tr = await (await f.call("transcribe", fd, u.token)).json();
+  assert.ok(tr.text.endsWith("\nEnglish:\nYiddish text"));
+
+  // Scanner callback cannot overwrite an already-approved ZIP (409) & oversized file_hashes stay valid JSON
+  const zipBytes = new Uint8Array([80, 75, 3, 4, 9, 9, 9, 9]);
+  const up = await (await f.call("contribute/upload-url", { filename: "ok.zip", bytes: zipBytes.byteLength }, u.token)).json();
+  await f.call(up.upload_url.replace(/^https:\/\/[^/]+\/api\/v1\//, ""), zipBytes, undefined, { method: "PUT" });
+  await f.call("contribute/finalize", { submission_id: up.submission_id }, u.token);
+  const bigHashes = Array.from({ length: 450 }, (_, i) => ({ name: `track_${i}_${"x".repeat(80)}.wav`, sha256: String(i).padStart(64, "0"), bytes: 100 }));
+  const scRes = await f.call(`admin/uploads/${up.submission_id}/scan`, { scan_status: "clean", summary: { audio_files_ok: 450, file_hashes: bigHashes } }, undefined, { headers: ownerHdr });
+  assert.equal(scRes.status, 200);
+  const rawSummary = f.db.prepare("SELECT scan_summary_json FROM zip_submissions WHERE submission_id=?").get(up.submission_id).scan_summary_json;
+  assert.doesNotThrow(() => JSON.parse(rawSummary), "scan_summary_json must remain valid JSON");
+  await f.call(`admin/uploads/${up.submission_id}/approve`, { credits: 100 }, undefined, { headers: ownerHdr });
+  assert.equal((await f.call(`admin/uploads/${up.submission_id}/scan`, { scan_status: "infected" }, undefined, { headers: ownerHdr })).status, 409);
+
+  // Stale uploading ZIP cleanup + rate_limits cleanup + broadcast
+  f.db.prepare("INSERT INTO zip_submissions(submission_id,user_id,kind,filename,bytes,r2_key,status,created_at,updated_at) VALUES('sub_stale',501,'zip','old.zip',10,'quarantine/501/sub_stale/old.zip','uploading',1,1)").run();
+  await f.env.R2_QUARANTINE.put("quarantine/501/sub_stale/old.zip", new Uint8Array([1, 2]));
+  const cln = await (await f.call("admin/maintenance/cleanup", {}, undefined, { headers: ownerHdr })).json();
+  assert.equal(cln.cleaned.expired_uploading_zips, 1);
+  assert.equal(await f.env.R2_QUARANTINE.head("quarantine/501/sub_stale/old.zip"), null);
+  const bc = await (await f.call("admin/broadcast", { title: "Hi all", message: "Maintenance done" }, undefined, { headers: ownerHdr })).json();
+  assert.equal(bc.sent_count, 1);
+
+  // Tightened diagnostics guard
+  await f.call("account/preferences", { consent_diagnostics: true }, u.token, { method: "PATCH" });
+  assert.equal((await f.call("telemetry/diagnostics", {}, u.token)).status, 400);
+  assert.equal((await f.call("telemetry/diagnostics", { filePath: "x" }, u.token)).status, 400);
+  assert.equal((await f.call("telemetry/diagnostics", { note: "failed at /tmp/foo.wav" }, u.token)).status, 400);
+  assert.equal((await f.call("telemetry/diagnostics", { note: "leak 3y_tok_abc" }, u.token)).status, 400);
+  assert.equal((await f.call("telemetry/diagnostics", { app_version: "0.8.0", ok: true, elapsed_ms: 42 }, u.token)).status, 204);
+
+  // Rankings unknown subpath -> 404, rankings_public=false -> 404
+  assert.equal((await f.call("rankings/nope")).status, 404);
+  await f.call("admin/config", { rankings_public: false }, undefined, { method: "PATCH", headers: ownerHdr });
+  assert.equal((await f.call("rankings/contributors")).status, 404);
+
+  // models/v4/file checks model_downloads_paused & banned_at
+  await f.env.R2_MODELS.put("v4/yiddish-frontier-v4-q4_k_m.gguf", new Uint8Array([1, 2, 3, 4]));
+  const mdl = await (await f.call("models/latest", undefined, u.token)).json();
+  const mdlRoute = mdl.download_url.replace(/^https:\/\/[^/]+\/api\/v1\//, "");
+  await f.call("admin/config", { model_downloads_paused: true }, undefined, { method: "PATCH", headers: ownerHdr });
+  assert.equal((await f.call(mdlRoute)).status, 503);
+  await f.call("admin/config", { model_downloads_paused: false }, undefined, { method: "PATCH", headers: ownerHdr });
+  await f.call("admin/users/501/adjust", { banned: true }, undefined, { headers: ownerHdr });
+  assert.equal((await f.call(mdlRoute)).status, 403);
+  // Revoke sessions endpoint
+  assert.equal((await f.call("admin/users/501/revoke-sessions", {}, undefined, { headers: ownerHdr })).status, 200);
 });

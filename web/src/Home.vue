@@ -2,20 +2,23 @@
 import Example from './Example.vue'
 import InkBook from './InkBook.vue'
 import Signature from './Signature.vue'
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import Night from './Night.vue'
 import Legal from './Legal.vue'
 declare const __THREE__: string
 declare const __WORD__: string
-declare const __APP_RELEASES__: {
+type AppRelease = {
   name: string
   os: string
   arch: string
   tag: string
   hash: string
   size: number
-}[]
-const files = __APP_RELEASES__
+}
+declare const __APP_RELEASES__: AppRelease[]
+const files = ref<AppRelease[]>([...__APP_RELEASES__])
+const banner = ref('')
+const privateMode = ref(true)
 const logo = [__THREE__, __WORD__]
 const route = location.pathname.replace(/\/$/, '')
 const legal = route === '/privacy' ? 'privacy' : route === '/terms' ? 'terms' : null
@@ -56,7 +59,7 @@ const questions = [
   {
     title: 'How can I earn credits?',
     answer:
-      'Open Contribute in your account menu to correct a 30-second transcript or submit a ZIP of recordings for review. Upload only material you have permission to share.',
+      'Open Contribute in your account menu to correct a 30-second transcript, upload a ZIP of recordings, or share a public media link for review. You can check submission status and reviewer replies directly in your in-app Notifications inbox. Share only material you have permission to provide.',
   },
 ]
 const mode = ref(0)
@@ -66,9 +69,49 @@ const osNames: Record<string, string> = {
   linux: 'Linux',
   android: 'Android',
 }
-const selected = ref(files[0]?.os ?? 'linux')
+const selected = ref(files.value[0]?.os ?? 'linux')
 const cli = ref(false)
 const copied = ref('')
+onMounted(async () => {
+  try {
+    const resp = await fetch('/api/v1/status', { cache: 'no-store' })
+    if (!resp.ok) return
+    const data = (await resp.json()) as {
+      private_mode?: unknown
+      hosted_paused?: unknown
+      site_status_banner?: unknown
+      maintenance_message?: unknown
+      app_releases?: unknown
+    }
+    if (typeof data.private_mode === 'boolean') privateMode.value = data.private_mode
+    const custom = typeof data.site_status_banner === 'string' ? data.site_status_banner.trim() : ''
+    const maint =
+      data.hosted_paused === true && typeof data.maintenance_message === 'string'
+        ? data.maintenance_message.trim()
+        : ''
+    banner.value = custom || maint
+    if (Array.isArray(data.app_releases) && data.app_releases.length > 0) {
+      const valid = data.app_releases.filter(
+        (r): r is AppRelease =>
+          Boolean(r) &&
+          typeof r === 'object' &&
+          typeof (r as AppRelease).name === 'string' &&
+          /^app-v\d+\.\d+\.\d+$/.test(String((r as AppRelease).tag ?? '')) &&
+          /^(linux|windows|macos|android)$/.test(String((r as AppRelease).os ?? '')) &&
+          typeof (r as AppRelease).arch === 'string' &&
+          Number.isSafeInteger((r as AppRelease).size) &&
+          (r as AppRelease).size > 0 &&
+          /^[a-f0-9]{64}$/.test(String((r as AppRelease).hash ?? '')),
+      )
+      if (valid.length > 0) {
+        files.value = valid
+        selected.value = valid[0].os
+      }
+    }
+  } catch {
+    // Keep build-time release metadata when previewed statically
+  }
+})
 async function copy(text: string) {
   try {
     await navigator.clipboard.writeText(text)
@@ -91,6 +134,7 @@ function command(windows: boolean) {
   <Legal v-if="legal" :page="legal" />
   <div v-else class="home">
     <section class="hero" id="top">
+      <div v-if="banner" class="status-banner" role="status">{{ banner }}</div>
       <Night />
       <div class="moon" aria-hidden="true"></div>
       <header>
@@ -219,7 +263,8 @@ function command(windows: boolean) {
         </div>
         <div v-if="!cli && !files.length" class="availability">
           <div class="availability-title">
-            <strong>Desktop &amp; Android</strong><span>Private testing</span>
+            <strong>Desktop &amp; Android</strong
+            ><span>{{ privateMode ? 'Private testing' : 'Coming soon' }}</span>
           </div>
           <div class="systems">
             <div v-for="(title, os) in osNames" :key="os">
@@ -257,8 +302,11 @@ function command(windows: boolean) {
             </div>
           </div>
           <div class="release-note">
-            App downloads are still private. Select Terminal for the CLI
-            installer.
+            {{
+              privateMode
+                ? 'App downloads are still private. Select Terminal for the CLI installer.'
+                : 'App packages are being finalized. Select Terminal for the CLI installer.'
+            }}
           </div>
         </div>
         <div v-else class="downloads">
@@ -366,6 +414,16 @@ function command(windows: boolean) {
   --ink: #f6f7ff;
   --accent: #a4beff;
   color: var(--ink);
+}
+.status-banner {
+  position: relative;
+  z-index: 3;
+  background: rgba(164, 190, 255, 0.14);
+  border-bottom: 1px solid rgba(164, 190, 255, 0.28);
+  color: #f6f7ff;
+  text-align: center;
+  padding: 10px 16px;
+  font-size: 0.92rem;
 }
 .hero {
   position: relative;

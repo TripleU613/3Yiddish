@@ -15,6 +15,7 @@ Environment variables:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import pathlib
@@ -23,6 +24,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 DEFAULT_BASE_URL = "https://3yiddish.tripleu.org"
 KEYRING_SERVICE = "3yiddish-admin"
@@ -190,11 +192,14 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
 
     sub.add_parser("overview", help="GET /api/v1/admin/overview")
+    p_health = sub.add_parser("health", help="GET /api/v1/admin/health")
+    p_health.add_argument("--live", action="store_true", help="Also probe Pod and Runpod Serverless /health endpoints")
     sub.add_parser("inbox", help="GET /api/v1/admin/inbox")
 
     p_uploads = sub.add_parser("uploads", help="GET /api/v1/admin/uploads")
     p_uploads.add_argument("--status", default="review")
     p_uploads.add_argument("--kind", choices=("all", "zip", "link"), default="all")
+    p_uploads.add_argument("--scan-status", default="")
 
     p_upload = sub.add_parser("upload", help="GET /api/v1/admin/uploads/<id>")
     p_upload.add_argument("id")
@@ -210,12 +215,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_approve.add_argument("--note", default=None)
     p_approve.add_argument("--delete-quarantine", action="store_true")
     p_approve.add_argument("--no-notify", action="store_true")
+    p_approve.add_argument("--no-jtech-pm", action="store_true")
 
     p_reject = sub.add_parser("reject", help="POST /api/v1/admin/uploads/<id>/reject")
     p_reject.add_argument("id")
     p_reject.add_argument("--reason", default=None)
     p_reject.add_argument("--keep-quarantine", action="store_true")
     p_reject.add_argument("--no-notify", action="store_true")
+    p_reject.add_argument("--no-jtech-pm", action="store_true")
+
+    p_scan = sub.add_parser("scan-upload", help="POST /api/v1/admin/uploads/<id>/scan")
+    p_scan.add_argument("id")
+    p_scan.add_argument("--status", required=True, choices=("clean", "infected", "rejected", "error"))
+    p_scan.add_argument("--summary-file", type=pathlib.Path, default=None)
 
     p_clips = sub.add_parser("clips", help="GET /api/v1/admin/clips")
     p_clips.add_argument("--status", default="open")
@@ -236,6 +248,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_review_clip.add_argument("--bonus", type=int, default=None)
     p_review_clip.add_argument("--reason", default=None)
     p_review_clip.add_argument("--keep-audio", action="store_true")
+
+    p_seed = sub.add_parser("seed-clip", help="POST /api/v1/admin/clips/seed (multipart WAV)")
+    p_seed.add_argument("wav_file", type=pathlib.Path)
+    p_seed.add_argument("--draft", required=True)
+    p_seed.add_argument("--duration-ms", type=int, default=15000)
+    p_seed.add_argument("--pool", choices=("train_pool", "bench_pool"), default="train_pool")
+    p_seed.add_argument("--canary", action="store_true")
+    p_seed.add_argument("--gold", default=None)
 
     p_export = sub.add_parser("export-clips", help="GET /api/v1/admin/export/clips")
     p_export.add_argument("--status", default="consensus")
@@ -272,6 +292,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_notify.add_argument("id")
     p_notify.add_argument("--title", required=True)
     p_notify.add_argument("--message", required=True)
+    p_notify.add_argument("--no-jtech-pm", action="store_true")
+
+    p_rev_ses = sub.add_parser("revoke-sessions", help="POST /api/v1/admin/users/<id>/revoke-sessions (owner)")
+    p_rev_ses.add_argument("id")
+
+    p_bc = sub.add_parser("broadcast", help="POST /api/v1/admin/broadcast (owner)")
+    p_bc.add_argument("--title", required=True)
+    p_bc.add_argument("--message", required=True)
+    p_bc.add_argument("--min-tl", type=int, default=0)
+    p_bc.add_argument("--limit", type=int, default=500)
 
     p_tel = sub.add_parser("telemetry", help="GET /api/v1/admin/telemetry")
     p_tel.add_argument("--kind", choices=("all", "diagnostics", "sample", "model_download"), default="all")
@@ -295,7 +325,36 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ops.add_argument("--upload-min-tl", type=int, default=None)
     p_ops.add_argument("--webhook", default=None, metavar="URL")
 
-    sub.add_parser("test-webhook", help="POST /api/v1/admin/webhooks/test")
+    p_cfg = sub.add_parser("config", help="GET /api/v1/admin/config (owner)")
+    p_cfg.add_argument("key", nargs="?", default=None)
+
+    p_cfg_set = sub.add_parser("config-set", help="PATCH /api/v1/admin/config (owner)")
+    p_cfg_set.add_argument("pairs", nargs="*", metavar="KEY=VALUE")
+    p_cfg_set.add_argument("--json-file", type=pathlib.Path, default=None)
+    p_cfg_set.add_argument("--force", action="store_true")
+
+    p_cfg_reset = sub.add_parser("config-reset", help="POST /api/v1/admin/config/reset (owner)")
+    p_cfg_reset.add_argument("keys", nargs="+")
+
+    sub.add_parser("secret-list", help="GET /api/v1/admin/secrets (owner, metadata only)")
+    p_sec_set = sub.add_parser("secret-set", help="PUT /api/v1/admin/secrets/<name> (owner; reads value from stdin/prompt)")
+    p_sec_set.add_argument("name")
+    p_sec_del = sub.add_parser("secret-del", help="DELETE /api/v1/admin/secrets/<name> (owner)")
+    p_sec_del.add_argument("name")
+
+    sub.add_parser("token-list", help="GET /api/v1/admin/tokens (owner)")
+    p_tok_new = sub.add_parser("token-create", help="POST /api/v1/admin/tokens (owner; prints token once)")
+    p_tok_new.add_argument("label")
+    p_tok_new.add_argument("--scopes", required=True, help="Comma-separated: read,triage,clips,notify,ops,maintenance")
+    p_tok_new.add_argument("--ttl-days", type=int, default=None)
+    p_tok_del = sub.add_parser("token-revoke", help="DELETE /api/v1/admin/tokens/<id> (owner)")
+    p_tok_del.add_argument("token_id")
+
+    p_wh = sub.add_parser("webhooks", help="GET /api/v1/admin/webhooks/deliveries")
+    p_wh.add_argument("--limit", type=int, default=50)
+
+    sub.add_parser("test-webhook", help="POST /api/v1/admin/webhooks/test (owner)")
+    sub.add_parser("cleanup", help="POST /api/v1/admin/maintenance/cleanup (maintenance)")
 
     p_audit = sub.add_parser("audit", help="GET /api/v1/admin/audit-log")
     p_audit.add_argument("--limit", type=int, default=50)
@@ -322,11 +381,18 @@ def _dispatch(args: argparse.Namespace, admin_key: str) -> object:
     if cmd == "overview":
         return call("GET", "/api/v1/admin/overview")
 
+    if cmd == "health":
+        return call("GET", "/api/v1/admin/health", query={"live": "1" if args.live else None})
+
     if cmd == "inbox":
         return call("GET", "/api/v1/admin/inbox")
 
     if cmd == "uploads":
-        return call("GET", "/api/v1/admin/uploads", query={"status": args.status, "kind": args.kind})
+        return call(
+            "GET",
+            "/api/v1/admin/uploads",
+            query={"status": args.status, "kind": args.kind, "scan_status": args.scan_status or None},
+        )
 
     if cmd == "upload":
         return call("GET", f"/api/v1/admin/uploads/{_quote_id(args.id)}")
@@ -351,6 +417,8 @@ def _dispatch(args: argparse.Namespace, admin_key: str) -> object:
             body["delete_quarantine"] = True
         if args.no_notify:
             body["notify"] = False
+        if args.no_jtech_pm:
+            body["mirror_jtech"] = False
         return call("POST", f"/api/v1/admin/uploads/{_quote_id(args.id)}/approve", body=body)
 
     if cmd == "reject":
@@ -361,7 +429,17 @@ def _dispatch(args: argparse.Namespace, admin_key: str) -> object:
             body["delete_quarantine"] = False
         if args.no_notify:
             body["notify"] = False
+        if args.no_jtech_pm:
+            body["mirror_jtech"] = False
         return call("POST", f"/api/v1/admin/uploads/{_quote_id(args.id)}/reject", body=body)
+
+    if cmd == "scan-upload":
+        body = {"scan_status": args.status}
+        if args.summary_file is not None:
+            if not args.summary_file.is_file():
+                raise AdminCliError(f"Summary file not found: {args.summary_file}")
+            body["summary"] = json.loads(args.summary_file.read_text(encoding="utf-8"))
+        return call("POST", f"/api/v1/admin/uploads/{_quote_id(args.id)}/scan", body=body)
 
     if cmd == "clips":
         return call("GET", "/api/v1/admin/clips", query={"status": args.status, "limit": args.limit})
@@ -392,6 +470,45 @@ def _dispatch(args: argparse.Namespace, admin_key: str) -> object:
         if args.keep_audio:
             body["delete_audio"] = False
         return call("POST", f"/api/v1/admin/clips/{_quote_id(args.id)}/review", body=body)
+
+    if cmd == "seed-clip":
+        if not args.wav_file.is_file():
+            raise AdminCliError(f"WAV file not found: {args.wav_file}")
+        boundary = f"----3y-{uuid.uuid4().hex}"
+        parts: list[bytes] = []
+        fields = {
+            "draft_text": args.draft,
+            "duration_ms": str(args.duration_ms),
+            "pool": args.pool,
+            "is_canary": "1" if args.canary else "0",
+        }
+        if args.gold is not None:
+            fields["canary_gold_text"] = args.gold
+        for k, v in fields.items():
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8"))
+        raw_wav = args.wav_file.read_bytes()
+        safe_name = args.wav_file.name.replace('"', "_")
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: audio/wav\r\n\r\n".encode("utf-8")
+            + raw_wav
+            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        )
+        req = urllib.request.Request(
+            _build_url(base_url, "/api/v1/admin/clips/seed"),
+            data=b"".join(parts),
+            method="POST",
+            headers={
+                "X-Admin-Key": admin_key,
+                "X-Admin-Actor": actor,
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "3y-admin/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            raise AdminCliError(_format_http_error(exc)) from None
 
     if cmd == "export-clips":
         return call(
@@ -441,10 +558,19 @@ def _dispatch(args: argparse.Namespace, admin_key: str) -> object:
         return call("POST", f"/api/v1/admin/users/{_quote_id(args.id)}/adjust", body=body)
 
     if cmd == "notify":
+        body = {"title": args.title, "message": args.message}
+        if args.no_jtech_pm:
+            body["mirror_jtech"] = False
+        return call("POST", f"/api/v1/admin/users/{_quote_id(args.id)}/notify", body=body)
+
+    if cmd == "revoke-sessions":
+        return call("POST", f"/api/v1/admin/users/{_quote_id(args.id)}/revoke-sessions", body={})
+
+    if cmd == "broadcast":
         return call(
             "POST",
-            f"/api/v1/admin/users/{_quote_id(args.id)}/notify",
-            body={"title": args.title, "message": args.message},
+            "/api/v1/admin/broadcast",
+            body={"title": args.title, "message": args.message, "min_tl": args.min_tl, "limit": args.limit},
         )
 
     if cmd == "telemetry":
@@ -480,8 +606,76 @@ def _dispatch(args: argparse.Namespace, admin_key: str) -> object:
             return call("GET", "/api/v1/admin/ops")
         return call("POST", "/api/v1/admin/ops", body=body)
 
+    if cmd == "config":
+        data = call("GET", "/api/v1/admin/config")
+        if args.key and isinstance(data, dict):
+            cfg = data.get("config") or {}
+            if args.key not in cfg:
+                raise AdminCliError(f"Unknown config key: {args.key}")
+            return {args.key: cfg[args.key]}
+        return data
+
+    if cmd == "config-set":
+        body = {}
+        if args.json_file is not None:
+            if not args.json_file.is_file():
+                raise AdminCliError(f"JSON file not found: {args.json_file}")
+            body.update(json.loads(args.json_file.read_text(encoding="utf-8")))
+        for pair in args.pairs:
+            if "=" not in pair:
+                raise AdminCliError(f"Expected KEY=VALUE, got: {pair}")
+            k, v = pair.split("=", 1)
+            k = k.strip()
+            if v in ("true", "false"):
+                body[k] = v == "true"
+            elif v.isdigit() or (v.startswith("-") and v[1:].isdigit()):
+                body[k] = int(v)
+            else:
+                body[k] = v
+        if args.force:
+            body["force"] = True
+        if not body:
+            raise AdminCliError("Provide KEY=VALUE pairs or --json-file.")
+        return call("PATCH", "/api/v1/admin/config", body=body)
+
+    if cmd == "config-reset":
+        return call("POST", "/api/v1/admin/config/reset", body={"keys": args.keys})
+
+    if cmd == "secret-list":
+        return call("GET", "/api/v1/admin/secrets")
+
+    if cmd == "secret-set":
+        if sys.stdin.isatty():
+            val = getpass.getpass(f"Enter secret value for {args.name}: ").strip()
+        else:
+            val = sys.stdin.read().strip()
+        if not val:
+            raise AdminCliError("Empty secret value.")
+        return call("PUT", f"/api/v1/admin/secrets/{_quote_id(args.name)}", body={"value": val})
+
+    if cmd == "secret-del":
+        return call("DELETE", f"/api/v1/admin/secrets/{_quote_id(args.name)}")
+
+    if cmd == "token-list":
+        return call("GET", "/api/v1/admin/tokens")
+
+    if cmd == "token-create":
+        body = {"label": args.label, "scopes": [s.strip() for s in args.scopes.split(",") if s.strip()]}
+        if args.ttl_days is not None:
+            body["ttl_days"] = args.ttl_days
+        return call("POST", "/api/v1/admin/tokens", body=body)
+
+    if cmd == "token-revoke":
+        return call("DELETE", f"/api/v1/admin/tokens/{_quote_id(args.token_id)}")
+
+    if cmd == "webhooks":
+        return call("GET", "/api/v1/admin/webhooks/deliveries", query={"limit": args.limit})
+
     if cmd == "test-webhook":
         return call("POST", "/api/v1/admin/webhooks/test", body={})
+
+    if cmd == "cleanup":
+        return call("POST", "/api/v1/admin/maintenance/cleanup", body={})
 
     if cmd == "audit":
         return call("GET", "/api/v1/admin/audit-log", query={"limit": args.limit})

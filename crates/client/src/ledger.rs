@@ -28,6 +28,12 @@ pub struct Ledger {
     pub jtech_username: String,
     pub balance_credits: i64,
     pub daily_audio_limit_min: u32,
+    #[serde(default)]
+    pub unread_notifications: u64,
+    #[serde(default)]
+    pub pending_submissions: u64,
+    #[serde(default)]
+    pub earning_frozen: bool,
     pub entries: Vec<Entry>,
     pub preferences: Option<super::privacy::Preferences>,
 }

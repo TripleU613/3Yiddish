@@ -117,6 +117,10 @@ enum Update {
     SignedIn(String),
     SignedOut(Result<()>),
     Clip(client::Clip),
+    Notifications(client::NotificationInbox),
+    NotificationsCleared,
+    Submissions(Vec<client::Submission>),
+    GatedModel(client::GatedModel),
     Receipt(Result<String>, ContributionDraft),
     Reply(String, String, bool, Operation),
     Draft(String),
@@ -1203,13 +1207,71 @@ impl State {
                     &[
                         "Refresh balance",
                         "Credit history",
+                        "Notifications",
                         "Hosted job",
                         "Contribute",
+                        "Local model",
                         "Hosted privacy",
                         "Devices",
                         "Log out",
                     ],
                 )
+            }
+            Update::Notifications(inbox) => {
+                let title = if inbox.unread_count > 0 {
+                    format!("Notifications · {} unread", inbox.unread_count)
+                } else {
+                    "Notifications".into()
+                };
+                let body = client::format_notifications(&inbox);
+                let actions: &[&str] = if inbox.unread_count > 0 {
+                    &["Mark all read", "Account"]
+                } else {
+                    &["Account"]
+                };
+                panel(u, &title, "", "", actions);
+                u.set_results(body.into());
+            }
+            Update::NotificationsCleared => {
+                u.info("All notifications marked read".into());
+                panel(
+                    u,
+                    "Notifications",
+                    "All caught up.",
+                    "",
+                    &["Account", "Close"],
+                );
+            }
+            Update::Submissions(items) => {
+                let can_dispute = items
+                    .iter()
+                    .any(|s| s.status == "rejected" && s.dispute_note.is_none());
+                let body = client::format_submissions(&items);
+                let actions: &[&str] = if can_dispute {
+                    &["Dispute submission", "Contribute"]
+                } else {
+                    &["Contribute"]
+                };
+                panel(u, "My submissions", "", "", actions);
+                u.set_results(body.into());
+            }
+            Update::GatedModel(m) => {
+                let gib = m.bytes as f64 / 1_073_741_824.0;
+                let detail = format!(
+                    "{} ({})\nFile: {}\nSize: {:.2} GiB\nVerified SHA-256 download via your signed-in account.",
+                    m.version, m.model_id, m.filename, gib
+                );
+                panel(
+                    u,
+                    "Local model",
+                    &detail,
+                    "",
+                    if engine::companion().is_ok() {
+                        &["Download and activate", "Account"]
+                    } else {
+                        &["Account"]
+                    },
+                );
             }
             Update::Devices(sessions) => self.show_devices(u, sessions),
             Update::Renewed => {
@@ -2217,10 +2279,26 @@ impl State {
                 };
                 let h = hosted()?;
                 self.balance.invalidate();
-                self.job(
-                    u,
-                    async move { Ok(Update::Privacy(h.privacy(change).await?)) },
-                );
+                self.job(u, async move {
+                    let saved = h.privacy(change).await?;
+                    if saved.consent_diagnostics && matches!(change, Some(Change::Diagnostics(true)))
+                    {
+                        let platform = if cfg!(target_os = "android") {
+                            "android"
+                        } else {
+                            "desktop"
+                        };
+                        let ev = client::DiagnosticEvent::new(
+                            platform,
+                            "diagnostics_enabled",
+                            None,
+                            None,
+                            Some(200),
+                        );
+                        let _ = h.send_diagnostic(&ev).await;
+                    }
+                    Ok(Update::Privacy(saved))
+                });
             }
             "Hosted job" => job_form(
                 u,
@@ -2298,13 +2376,105 @@ impl State {
                     Ok(Update::SignedOut(h.revoke().await))
                 })
             }
+            "Notifications" => {
+                let h = hosted()?;
+                self.named_job(u, "Loading notifications", async move {
+                    Ok(Update::Notifications(h.notifications().await?))
+                });
+            }
+            "Mark all read" => {
+                let h = hosted()?;
+                self.named_job(u, "Updating notifications", async move {
+                    h.mark_notifications_read(None).await?;
+                    Ok(Update::NotificationsCleared)
+                });
+            }
+            "Local model" => {
+                let h = hosted()?;
+                self.named_job(u, "Checking local model", async move {
+                    Ok(Update::GatedModel(h.latest_model().await?))
+                });
+            }
             "Contribute" => panel(
                 u,
                 c,
-                "Earn credits by correcting a transcript or submitting a ZIP for review.",
+                "Earn credits by correcting a transcript, uploading a ZIP, or sharing a public media link.",
                 "",
-                &["Correct a clip", "Choose ZIP", "Sharing"],
+                &[
+                    "Correct a clip",
+                    "Choose ZIP",
+                    "Submit link",
+                    "My submissions",
+                    "Sharing",
+                ],
             ),
+            "Submit link" => {
+                let Some(_) = self.contribution_client(u)? else {
+                    return Ok(());
+                };
+                panel(
+                    u,
+                    "Submit link",
+                    "Paste a public https:// media URL on line 1, and an optional note after a space or new line.",
+                    "https://…",
+                    &["Send link", "Contribute"],
+                );
+            }
+            "Send link" => {
+                let Some(h) = self.contribution_client(u)? else {
+                    return Ok(());
+                };
+                let raw = visible_answer(u).to_string();
+                let trimmed = raw.trim();
+                let (url, note) = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(u, n)| (u.to_owned(), n.trim().to_owned()))
+                    .unwrap_or_else(|| (trimmed.to_owned(), String::new()));
+                ensure!(
+                    url.starts_with("https://"),
+                    "Enter a public https:// link."
+                );
+                client::check_archive_note(&note)?;
+                self.named_job(u, "Submitting link", async move {
+                    Ok(Update::Receipt(
+                        h.submit_link(&url, &note).await,
+                        ContributionDraft::Note(raw),
+                    ))
+                });
+            }
+            "My submissions" => {
+                let h = hosted()?;
+                self.named_job(u, "Loading submissions", async move {
+                    Ok(Update::Submissions(h.submissions().await?))
+                });
+            }
+            "Dispute submission" => {
+                let _ = hosted()?;
+                panel(
+                    u,
+                    "Dispute submission",
+                    "Enter the rejected submission ID followed by a brief reason.",
+                    "sub_… reason",
+                    &["Send dispute", "My submissions"],
+                );
+            }
+            "Send dispute" => {
+                let h = hosted()?;
+                let raw = visible_answer(u).to_string();
+                let (sub_id, note) = raw
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .context("Enter <submission_id> followed by your reason")?;
+                let sub_id = sub_id.to_owned();
+                let note = note.trim().to_owned();
+                self.named_job(u, "Submitting dispute", async move {
+                    let st = h.dispute_submission(&sub_id, &note).await?;
+                    Ok(Update::Receipt(
+                        Ok(format!("disputed ({st})")),
+                        ContributionDraft::Note(raw),
+                    ))
+                });
+            }
             "Correct a clip" => {
                 let h = hosted()?;
                 self.named_job(u, "Loading clip", async move {

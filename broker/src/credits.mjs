@@ -1,5 +1,5 @@
 // Credits pricing, atomic hold/settle/refund ledger, daily caps & Runpod burn circuit breaker.
-// Reflects Usher's locked Phase 0 decisions #4, #5, #7.
+// Every rate/cap can be overridden dynamically via the owner-only Admin API (`cfg`).
 
 export const CREDIT_RATES = {
   STT_PER_MIN: 10,
@@ -15,8 +15,8 @@ export const CREDIT_RATES = {
   DAILY_MIN_CAP_TL0: 15,
   DAILY_MIN_CAP_TL1: 60,
   TL0_UPGRADE_CORRECTIONS: 3,
-  DEFAULT_DAILY_SPEND_CAP_CENTS: 500, // $5.00/day global Runpod circuit breaker
-  EST_CENTS_PER_AUDIO_MIN: 1, // ~$0.0048/min avg -> conservative 1 cent/min burn accounting
+  DEFAULT_DAILY_SPEND_CAP_CENTS: 500,
+  EST_CENTS_PER_AUDIO_MIN: 1,
 };
 
 export function utcDayKey(nowSec) {
@@ -27,27 +27,38 @@ export function utcDayKey(nowSec) {
   return `${y}-${m}-${day}`;
 }
 
-export function effectiveDailyAudioLimitMin(user) {
-  if ((user.trust_level || 0) >= 1 || (user.accepted_corrections || 0) >= CREDIT_RATES.TL0_UPGRADE_CORRECTIONS) {
-    return CREDIT_RATES.DAILY_MIN_CAP_TL1;
+export function effectiveDailyAudioLimitMin(user, cfg = null) {
+  const upgrade = cfg ? cfg.tl0_upgrade_corrections : CREDIT_RATES.TL0_UPGRADE_CORRECTIONS;
+  const tl1Cap = cfg ? cfg.daily_min_cap_tl1 : CREDIT_RATES.DAILY_MIN_CAP_TL1;
+  const tl0Cap = cfg ? cfg.daily_min_cap_tl0 : CREDIT_RATES.DAILY_MIN_CAP_TL0;
+  if ((user.trust_level || 0) >= 1 || (user.accepted_corrections || 0) >= upgrade) {
+    return tl1Cap;
   }
-  return CREDIT_RATES.DAILY_MIN_CAP_TL0;
+  return tl0Cap;
 }
 
-export function estimateJobCredits(mode, { durationMs = 0, textLen = 0 }) {
+export function estimateJobCredits(mode, { durationMs = 0, textLen = 0 }, cfg = null) {
   if (mode === "translate") {
-    return Math.max(1, Math.ceil(Math.max(1, textLen) / 500) * CREDIT_RATES.TRANSLATE_PER_500_CHARS);
+    const rate = cfg ? cfg.translate_per_500_chars : CREDIT_RATES.TRANSLATE_PER_500_CHARS;
+    if (rate <= 0) return 0;
+    return Math.max(1, Math.ceil(Math.max(1, textLen) / 500) * rate);
   }
   const mins = Math.max(0.5, durationMs / 60000);
   if (mode === "speech_en") {
-    return Math.max(CREDIT_RATES.SPEECH_EN_MIN_CREDITS, Math.ceil(mins * CREDIT_RATES.SPEECH_EN_PER_MIN));
+    const perMin = cfg ? cfg.speech_en_per_min : CREDIT_RATES.SPEECH_EN_PER_MIN;
+    const minCr = cfg ? cfg.speech_en_min_credits : CREDIT_RATES.SPEECH_EN_MIN_CREDITS;
+    return Math.max(minCr, Math.ceil(mins * perMin));
   }
-  return Math.max(CREDIT_RATES.STT_MIN_CREDITS, Math.ceil(mins * CREDIT_RATES.STT_PER_MIN));
+  const perMin = cfg ? cfg.stt_per_min : CREDIT_RATES.STT_PER_MIN;
+  const minCr = cfg ? cfg.stt_min_credits : CREDIT_RATES.STT_MIN_CREDITS;
+  return Math.max(minCr, Math.ceil(mins * perMin));
 }
 
-export function estimateSharingCashback(mode, durationMs, consentSharing, privateNote) {
+export function estimateSharingCashback(mode, durationMs, consentSharing, privateNote, cfg = null) {
   if (!consentSharing || privateNote || mode === "translate" || durationMs < 15000) return 0;
-  return Math.max(1, Math.floor((durationMs / 60000) * CREDIT_RATES.SHARING_CASHBACK_PER_MIN));
+  const rate = cfg ? cfg.sharing_cashback_per_min : CREDIT_RATES.SHARING_CASHBACK_PER_MIN;
+  if (rate <= 0) return 0;
+  return Math.max(1, Math.floor((durationMs / 60000) * rate));
 }
 
 export async function getSystemSetting(sql, key, fallback) {
@@ -64,10 +75,17 @@ export async function setSystemSetting(sql, key, value, nowSec) {
   ).run();
 }
 
-export async function checkGlobalOpsGate(sql, nowSec) {
-  const paused = await getSystemSetting(sql, "hosted_paused", "0");
-  if (paused === "1") return { ok: false, reason: "Hosted inference is temporarily paused." };
-  const capCents = Number(await getSystemSetting(sql, "daily_spend_cap_cents", String(CREDIT_RATES.DEFAULT_DAILY_SPEND_CAP_CENTS)));
+export async function checkGlobalOpsGate(sql, nowSec, cfg = null) {
+  const paused = cfg ? cfg.hosted_paused : (await getSystemSetting(sql, "hosted_paused", "0")) === "1";
+  if (paused) {
+    return {
+      ok: false,
+      reason: (cfg && cfg.maintenance_message) || "Hosted inference is temporarily paused.",
+    };
+  }
+  const capCents = cfg
+    ? cfg.daily_spend_cap_cents
+    : Number(await getSystemSetting(sql, "daily_spend_cap_cents", String(CREDIT_RATES.DEFAULT_DAILY_SPEND_CAP_CENTS)));
   const dayKey = `daily_spend_cents_${utcDayKey(nowSec)}`;
   const spentCents = Number(await getSystemSetting(sql, dayKey, "0"));
   if (Number.isFinite(capCents) && capCents > 0 && spentCents >= capCents) {

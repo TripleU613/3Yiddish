@@ -19,10 +19,23 @@ pub enum Contribution {
         clip_id: String,
         transcript: PathBuf,
     },
-    /// Send an archive for Usher's review.
+    /// Send an archive for review.
     Upload {
         zip: PathBuf,
         #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Submit a public https:// media link (YouTube, Drive, Dropbox, Mega, etc.) for review.
+    Link {
+        url: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// List your ZIP and link submissions with status, reviewer notes and awards.
+    Status,
+    /// Submit a single appeal note for a rejected submission.
+    Dispute {
+        submission_id: String,
         note: String,
     },
 }
@@ -38,6 +51,7 @@ pub async fn dispatch(cmd: &Command) -> Result<bool> {
             | Command::Job { .. }
             | Command::Credits { .. }
             | Command::Contribute { .. }
+            | Command::Notifications { .. }
             | Command::Translate { hosted: true, .. }
             | Command::Transcribe { hosted: true, .. }
     ) {
@@ -57,6 +71,7 @@ pub async fn dispatch(cmd: &Command) -> Result<bool> {
             | Job { .. }
             | Credits { .. }
             | Contribute { .. }
+            | Notifications { .. }
             | Translate { hosted: true, .. }
             | Transcribe { hosted: true, .. }
     ) {
@@ -93,6 +108,16 @@ pub async fn dispatch(cmd: &Command) -> Result<bool> {
                         .map(|s| Change::ModelSharing(s == "on"))
                 });
             let saved = hosted.privacy(change).await?;
+            if saved.consent_diagnostics && matches!(change, Some(Change::Diagnostics(true))) {
+                let ev = three_yiddish_client::DiagnosticEvent::new(
+                    "cli",
+                    "diagnostics_enabled",
+                    None,
+                    None,
+                    Some(200),
+                );
+                let _ = hosted.send_diagnostic(&ev).await;
+            }
             let label = |on| if on { "on" } else { "off" };
             println!(
                 "Hosted diagnostics {}\nHosted model sharing {}",
@@ -214,7 +239,36 @@ pub async fn dispatch(cmd: &Command) -> Result<bool> {
                 }
                 println!("{}", status?);
             }
+            Contribution::Link { url, note } => {
+                println!("{}", hosted.submit_link(url, note).await?);
+            }
+            Contribution::Status => {
+                let items = hosted.submissions().await?;
+                println!("{}", three_yiddish_client::format_submissions(&items));
+            }
+            Contribution::Dispute {
+                submission_id,
+                note,
+            } => {
+                println!(
+                    "Submission {}.",
+                    hosted.dispute_submission(submission_id, note).await?
+                );
+            }
         },
+        Notifications { read, read_all } => {
+            if *read_all {
+                let left = hosted.mark_notifications_read(None).await?;
+                println!("Marked all notifications read ({left} unread).");
+            } else if let Some(nid) = read {
+                let left = hosted.mark_notifications_read(Some(nid)).await?;
+                println!("Marked {nid} read ({left} unread).");
+            } else {
+                let inbox = hosted.notifications().await?;
+                println!("Unread: {}", inbox.unread_count);
+                println!("{}", three_yiddish_client::format_notifications(&inbox));
+            }
+        }
         Translate {
             direction, text, ..
         } => println!(
@@ -252,6 +306,31 @@ pub async fn dispatch(cmd: &Command) -> Result<bool> {
         _ => unreachable!(),
     }
     Ok(true)
+}
+
+/// Request a gated Frontier v4 signed download when signed in and no custom model index is set.
+#[cfg(target_os = "android")]
+pub async fn try_gated_model() -> Result<Option<three_yiddish_client::GatedModel>> {
+    Ok(None)
+}
+
+/// Request a gated Frontier v4 signed download when signed in and no custom model index is set.
+#[cfg(not(target_os = "android"))]
+pub async fn try_gated_model() -> Result<Option<three_yiddish_client::GatedModel>> {
+    if std::env::var_os("THREE_YIDDISH_MODEL_INDEX").is_some() {
+        return Ok(None);
+    }
+    let Some(token) = three_yiddish_client::desktop::token("cli").ok().flatten() else {
+        return Ok(None);
+    };
+    let hosted = Hosted::new(token)?.with_home(&three_yiddish::paths::home()?);
+    match hosted.latest_model().await {
+        Ok(model) => Ok(Some(model)),
+        Err(err) if err.to_string().contains("404") || err.to_string().contains("Not found") => {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(not(target_os = "android"))]

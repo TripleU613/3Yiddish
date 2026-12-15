@@ -56,6 +56,10 @@ buckets, or running `cf deploy`.
      `audio_sha256` on `contribute_clips`, `ip_hash` on `contribute_corrections`,
      and `kind`, `source_url`, `content_sha256`, `duplicate_of`,
      `user_notified_at` on `zip_submissions`.
+   - `migrations/0005_admin_control_inbox.sql` *(additive control plane & inbox)*:
+     adds `admin_tokens` (SHA-256 hashed scoped `3y_agt_*` agent keys),
+     `user_notifications` (self-hosted user inbox), `webhook_deliveries` (last
+     200 delivery outcomes), and `dispute_note` / `disputed_at` on `zip_submissions`.
 2. **Private Preview Gate (`PRIVATE_ALLOWED_JTECH_USER_IDS`):**
    - When set (currently `"43"` in `cloudflare.config.ts`), public rankings
      return `404`, non-owner JTech logins are rejected `403` before creating any
@@ -220,5 +224,20 @@ Use `broker/scripts/3y-admin.py` (CLI wrapper using `X-Admin-Key`) for agent tri
   - `GET /api/v1/admin/ops` & `POST /api/v1/admin/ops` — `{hosted_paused?, daily_spend_cap_cents?, model_downloads_paused?, model_download_min_tl?, upload_min_tl?, admin_webhook_url?}` (also reports `jtech_pm_configured`).
   - `POST /api/v1/admin/webhooks/test` — sends a signed `admin.test` webhook immediately.
   - `GET /api/v1/admin/audit-log?limit=200` — immutable audit trail of all admin/agent actions.
-- **Signed Webhook Events (`X-3Yiddish-Event`, `X-3Yiddish-Timestamp`, `X-3Yiddish-Signature: sha256=...`):**
-  Non-blocking `ctx.waitUntil` delivery (auto-formats Discord & Slack webhooks, raw JSON for custom agent receivers) on `upload.finalized`, `upload.link_submitted`, `upload.scanned`, `clip.shared`, `clip.consensus`, `user.canary_frozen`, `model.downloaded`, `ops.spend_cap_hit`, and `admin.test`.
+- **Signed Webhook Events (`X-3Yiddish-Event`, `X-3Yiddish-Timestamp`, `X-3Yiddish-Signature: sha256=...` when `admin_webhook_secret` is set):**
+  Non-blocking `ctx.waitUntil` delivery (public `https://` only, redirects blocked, last 200 outcomes stored in `webhook_deliveries`, inspectable via `GET /api/v1/admin/webhooks/deliveries`; root `ADMIN_API_SECRET` is never reused for webhook signing) on `upload.finalized`, `upload.link_submitted`, `upload.disputed`, `upload.scanned`, `clip.shared`, `clip.consensus`, `user.canary_frozen`, `model.downloaded`, `ops.spend_cap_hit`, and `admin.test`.
+- **Owner-Only Control Plane (requires root `ADMIN_API_SECRET` or verified admin session — never a `3y_agt_*` agent token):**
+  - `GET/PATCH /api/v1/admin/config` & `POST /api/v1/admin/config/reset` — live runtime settings with fail-closed env defaults (`private_mode`, `private_allowed_user_ids`, `rankings_public`, `admin_allowed_ips` stored hashed with self-lockout guard, `sso_callback_origin`, `starter_credits_enabled`, `starter_tl0..2`, all kill switches, pricing/rewards, caps/rate limits, trust-level gates, `inference_backend`, `model_*`, `admin_webhook_url`, `admin_webhook_events`, `jtech_pm_enabled`, `jtech_pm_username`, `site_status_banner`, `maintenance_message`, `app_releases_json`).
+  - `GET/PUT/DELETE /api/v1/admin/secrets` — AES-256-GCM encrypted-at-rest secrets (`jtech_api_key`, `admin_webhook_secret`, `scanner_secret`, `pod_api_key`, `pod_inference_url`, `runpod_api_key`, `runpod_endpoint_id`, `model_sign_secret`). Never returns plaintext; root secrets (`ADMIN_API_SECRET`, `JTECH_SSO_SECRET`, `EPHEMERAL_FETCH_SECRET`, `WATERMARK_SECRET`) stay strictly in Cloudflare Worker Secrets.
+  - `GET/POST/DELETE /api/v1/admin/tokens` — mint, list, and revoke scoped `3y_agt_*` agent keys (`read`, `triage`, `clips`, `notify`, `ops`, `maintenance`).
+  - `POST /api/v1/admin/broadcast`, `POST /api/v1/admin/users/{id}/revoke-sessions`, `GET /api/v1/admin/health?live=1`, `POST /api/v1/admin/uploads/{id}/scan`, and `POST /api/v1/admin/maintenance/cleanup`.
+- **Self-Hosted User Inbox, Status & Disputes (no external forum key required):**
+  - `GET /api/v1/status` — public non-sensitive runtime status (minimal when `private_mode=true`).
+  - `GET /api/v1/notifications`, `POST /api/v1/notifications/{id}/read`, `POST /api/v1/notifications/read-all`, `DELETE /api/v1/notifications`.
+  - `POST /api/v1/contribute/submissions/{id}/dispute` — single appeal note on a rejected submission (surfaces in `admin/inbox.disputed_uploads`).
+  - `GET /api/v1/account/export` — user metadata export (zero raw audio/tokens/IPs).
+- **Automated Scanner Worker (`broker/scripts/3y-scanner-daemon.py`):**
+  Mint a scoped token once (`3y-admin.py token-create scanner --scopes read,triage,maintenance --ttl-days 90`) and run on cron or a systemd user timer:
+  ```sh
+  THREE_YIDDISH_ADMIN_KEY="3y_agt_..." python3 broker/scripts/3y-scanner-daemon.py --once --cleanup
+  ```

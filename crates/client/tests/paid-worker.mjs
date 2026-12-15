@@ -42,6 +42,7 @@ const server = createServer(async (req, res) => {
       assert.deepEqual(Buffer.concat(chunks), Buffer.from("PK\x03\x04demo"));
       assert.equal(url.searchParams.get("X-Amz-SignedHeaders"), "content-length;content-type;host");
       assert.ok(url.searchParams.has("X-Amz-Signature"));
+      await env.R2_QUARANTINE.put(key, Buffer.concat(chunks));
       storedId = row.submission_id;
       res.writeHead(200).end();
       return;

@@ -106,10 +106,19 @@ enum Command {
         #[arg(long)]
         history: bool,
     },
-    /// Earn credits with a clip correction or a ZIP for review.
+    /// Earn credits with a clip correction, a ZIP archive, or a public media link.
     Contribute {
         #[command(subcommand)]
         action: hosted::Contribution,
+    },
+    /// Read or clear your self-hosted 3Yiddish notifications.
+    Notifications {
+        /// Mark a single notification ID as read.
+        #[arg(long)]
+        read: Option<String>,
+        /// Mark all notifications as read.
+        #[arg(long, conflicts_with = "read")]
+        read_all: bool,
     },
     /// Run the HTTP service. Never starts or rents a model automatically.
     Serve {
@@ -697,9 +706,10 @@ async fn main() -> Result<()> {
     if let Command::Model { action } = &cli.command {
         match action {
             ModelAction::Pull => {
+                let gated = hosted::try_gated_model().await?;
                 let (mut last, mut file) = (0u64, String::new());
                 let version = tokio::task::spawn_blocking(move || {
-                    three_yiddish::model::pull(&models, &mut |name, done, total| {
+                    let mut on_progress = |name: &str, done: u64, total: u64| {
                         let pct = done * 100 / total.max(1);
                         // Each file gets its own line (the next one's name may be shorter).
                         if file != name {
@@ -713,7 +723,20 @@ async fn main() -> Result<()> {
                             last = pct;
                             eprint!("\r{name}: {pct}%   ");
                         }
-                    })
+                    };
+                    if let Some(m) = gated {
+                        three_yiddish::model::pull_gated(
+                            &models,
+                            &m.version,
+                            &m.filename,
+                            m.bytes,
+                            &m.sha256,
+                            &m.download_url,
+                            &mut on_progress,
+                        )
+                    } else {
+                        three_yiddish::model::pull(&models, &mut on_progress)
+                    }
                 })
                 .await?
                 .map_err(|error| {
@@ -1060,6 +1083,7 @@ async fn main() -> Result<()> {
         | Command::Job { .. }
         | Command::Credits { .. }
         | Command::Contribute { .. }
+        | Command::Notifications { .. }
         | Command::Serve { .. }
         | Command::Export { .. }
         | Command::Eval { .. }
