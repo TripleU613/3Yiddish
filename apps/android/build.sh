@@ -8,15 +8,7 @@ export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
 export PATH="$ANDROID_HOME/build-tools/35.0.0:$HOME/.cargo/bin:$PATH"
 profile=debug
 cargo_profile=debug
-engine=false
 name=3Yiddish
-unsigned=unsigned.apk
-if [[ ${1:-} == --engine ]]; then
-    engine=true
-    name=3Yiddish-Engine
-    unsigned=engine-unsigned.apk
-    shift
-fi
 cargo_args=()
 link_args=(--debug-mode)
 if [[ ${1:-} == --compact ]]; then
@@ -53,13 +45,9 @@ for abi do
         x86_64) triple=x86_64-linux-android ;;
         *) echo "Unsupported ABI $abi" >&2; exit 1 ;;
     esac
-    if [[ $engine == false ]]; then
-        cargo ndk --platform 28 -t "$abi" -o "$work/lib" build --locked "${cargo_args[@]}" --lib
-        # Strip only staged copies. Cargo keeps developer symbols for debugging.
-        "$strip" --strip-unneeded "$work/lib/$abi/libyiddish.so"
-        continue
-    fi
-    mkdir -p "$work/lib/$abi"
+    cargo ndk --platform 28 -t "$abi" -o "$work/lib" build --locked "${cargo_args[@]}" --lib
+    # Strip only staged copies. Cargo keeps developer symbols for debugging.
+    "$strip" --strip-unneeded "$work/lib/$abi/libyiddish.so"
     # Build the same CLI as a separate process so its model work cannot block Slint.
     (
         export CARGO_TARGET_DIR="$PWD/target/companion"
@@ -74,41 +62,20 @@ for abi do
         "$strip" --strip-unneeded "$work/lib/$abi/"*.so
     )
 done
-if [[ $engine == true ]]; then
-    # Data-only package: Android extracts the native companion, no Activity or permissions.
-    python3 - "$work/AndroidManifest.xml" <<'PYXML'
-import sys
-from xml.etree import ElementTree as ET
-ns = "http://schemas.android.com/apk/res/android"
-ET.register_namespace("android", ns)
-a = "{" + ns + "}"
-base = ET.parse("android/AndroidManifest.xml").getroot()
-manifest = ET.Element("manifest", dict(base.attrib))
-manifest.set("package", base.get("package") + ".engine")
-manifest.append(base.find("uses-sdk"))
-ET.SubElement(manifest, "application", {
-    a+"label": "3Yiddish Local Engine", a+"hasCode": "false",
-    a+"allowBackup": "false", a+"extractNativeLibs": "true"
-})
-ET.ElementTree(manifest).write(sys.argv[1], encoding="utf-8")
-PYXML
-    aapt2 link "${link_args[@]}" -I "$ANDROID_JAR" --manifest "$work/AndroidManifest.xml" -o "$work/app.apk"
-else
-    python3 android/slint_ime.py "$triple" "$work/SlintAndroidJavaHelper.java"
-    javac --release 11 -classpath "$ANDROID_JAR" -d "$work/classes" android/MainActivity.java "$work/SlintAndroidJavaHelper.java"
-    d8 --min-api 28 --lib "$ANDROID_JAR" --output "$work" "$work/classes/org/tripleu/yiddish/MainActivity.class" "$work/classes/dev/slint/android/"*.class
-    aapt2 compile --dir android/res -o "$work/res.zip"
-    aapt2 link "${link_args[@]}" -I "$ANDROID_JAR" --manifest android/AndroidManifest.xml -o "$work/app.apk" "$work/res.zip"
-fi
+python3 android/slint_ime.py "$triple" "$work/SlintAndroidJavaHelper.java"
+javac --release 11 -classpath "$ANDROID_JAR" -d "$work/classes" android/MainActivity.java "$work/SlintAndroidJavaHelper.java"
+d8 --min-api 28 --lib "$ANDROID_JAR" --output "$work" "$work/classes/org/tripleu/yiddish/MainActivity.class" "$work/classes/dev/slint/android/"*.class
+aapt2 compile --dir android/res -o "$work/res.zip"
+aapt2 link "${link_args[@]}" -I "$ANDROID_JAR" --manifest android/AndroidManifest.xml -o "$work/app.apk" "$work/res.zip"
 cd "$work"
-if [[ $engine == false ]]; then zip -q app.apk classes.dex; fi
+zip -q app.apk classes.dex
 zip -9q app.apk lib/*/*.so
 zipalign -P 16 4 app.apk aligned.apk
 if [[ $profile == release ]]; then
     zipalign -c -P 16 4 aligned.apk
     mkdir -p "$out/$tag"
-    mv aligned.apk "$out/$tag/$unsigned"
-    echo "$out/$tag/$unsigned"
+    mv aligned.apk "$out/$tag/unsigned.apk"
+    echo "$out/$tag/unsigned.apk"
     exit 0
 fi
 if [[ $profile == compact ]]; then name+=-Compact; fi

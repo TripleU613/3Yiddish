@@ -88,23 +88,6 @@ public final class MainActivity extends NativeActivity {
                 ? "denied" : "settings");
     }
 
-    // Resolve only the package-managed native directory of our matching signed add-on.
-    private String engineDirectory() {
-        android.content.pm.PackageManager pm = getPackageManager();
-        try {
-            String id = getPackageName() + ".engine";
-            android.content.pm.PackageInfo engine = pm.getPackageInfo(id, 0);
-            if (pm.checkSignatures(getPackageName(), id) != android.content.pm.PackageManager.SIGNATURE_MATCH)
-                return "untrusted";
-            if (engine.getLongVersionCode() != pm.getPackageInfo(getPackageName(), 0).getLongVersionCode())
-                return "mismatch";
-            if (engine.applicationInfo == null || !engine.applicationInfo.enabled) return "";
-            return engine.applicationInfo.nativeLibraryDir;
-        } catch (android.content.pm.PackageManager.NameNotFoundException absent) {
-            return "";
-        }
-    }
-
     // OS APIs without NDK equivalents. All flow state stays in Rust.
     public String bridge(int op, String arg) throws Exception {
         switch (op) {
@@ -116,10 +99,7 @@ public final class MainActivity extends NativeActivity {
                 runOnUiThread(() -> setModal("open".equals(arg)));
                 return "";
             case 21: return getCacheDir().getAbsolutePath();
-            case 18: return engineDirectory();
-            case 42:
-                startActivity(new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS));
-                break;
+            case 18: return getApplicationInfo().nativeLibraryDir;
             case 19: return getFilesDir().getAbsolutePath();
             case 1: case 2: case 5: case 13: case 14: case 15: case 16: case 17: case 20: case 23: case 24: case 25: case 26: case 27: case 28: case 29: case 30: case 31: case 32: case 33:
                 Intent pick = new Intent(op == 5 || op == 13 || op == 17 || op == 30 || op == 33 ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)

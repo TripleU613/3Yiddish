@@ -2126,9 +2126,6 @@ impl State {
                     Ok(Update::Diagnostics(local.status().await?, select_local))
                 });
             }
-            #[cfg(target_os = "android")]
-            "Open Downloads" if u.get_panel() == "On-device AI" => { android::call(42, "")?; }
-            "Check again" if u.get_panel() == "On-device AI" => self.engine_panel(u),
             "Local engine" => self.engine_panel(u),
             "Start engine" => self.start(u, false)?,
             "Stop engine" => self.stop(u)?,

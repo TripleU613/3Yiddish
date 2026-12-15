@@ -49,7 +49,7 @@ const questions = [
   {
     title: 'Can I transcribe offline?',
     answer:
-      'Yes. Install the optional local engine and a compatible model first. On Android, use the Local Engine APK that matches your app version. Select Local before recording.',
+      'Yes. Download a compatible model inside the app, then select Local before recording.',
   },
   {
     title: 'Where does my audio go?',

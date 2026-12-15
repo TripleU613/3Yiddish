@@ -5,14 +5,7 @@ use three_yiddish_client::companion::Companion;
 pub(super) fn companion() -> Result<Companion> {
     #[cfg(target_os = "android")]
     {
-        let location = super::android::call(18, "")?;
-        let dir = match location.as_str() {
-            "" => anyhow::bail!("Install the optional 3Yiddish Local Engine APK for this version to use local tools."),
-            "untrusted" => anyhow::bail!("The Local Engine signature does not match this app. Remove it before installing a trusted copy."),
-            "mismatch" => anyhow::bail!("Update the Local Engine APK to match this app version."),
-            path => std::path::PathBuf::from(path),
-        };
-        anyhow::ensure!(dir.is_absolute() && dir.join("lib3yiddish_cli.so").is_file(), "Install the Local Engine APK for this device architecture.");
+        let dir = std::path::PathBuf::from(super::android::call(18, "")?);
         let home = std::path::PathBuf::from(super::android::call(19, "")?);
         Companion::new(dir.join("lib3yiddish_cli.so"), Some(home))
     }
@@ -29,17 +22,6 @@ pub(super) fn companion() -> Result<Companion> {
 
 impl State {
     pub(super) fn engine_panel(&self, u: &AppWindow) {
-        #[cfg(target_os = "android")]
-        if self.managed.is_none() && let Err(reason) = companion() {
-            panel(
-                u,
-                "On-device AI",
-                &format!("{reason}\n\nHosted works without it. Models are separate downloads."),
-                "",
-                &["Open Downloads", "Check again", "Use running service", "Close"],
-            );
-            return;
-        }
         if self.managed.is_some() {
             panel(
                 u,

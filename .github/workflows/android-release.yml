@@ -37,10 +37,8 @@ jobs:
           sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;30.0.16248370"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
           cargo install cargo-ndk --version 4.1.2 --locked
-      - name: Build main app and optional local engine
-        run: |
-          bash apps/android/build.sh --release "$GITHUB_REF_NAME"
-          bash apps/android/build.sh --engine --release "$GITHUB_REF_NAME"
+      - name: Build universal APK
+        run: bash apps/android/build.sh --release "$GITHUB_REF_NAME"
       - name: Sign and verify the package
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -56,15 +54,13 @@ jobs:
           unset ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD
           python3 apps/android/sign.py "$GITHUB_REF_NAME" --keystore "$keys/store.p12" \
             --alias 3yiddish --password-file "$keys/password" --certificate-sha256 "$ANDROID_SIGNER_SHA256"
-          python3 apps/android/sign.py --engine "$GITHUB_REF_NAME" --keystore "$keys/store.p12" \
-            --alias 3yiddish --password-file "$keys/password" --certificate-sha256 "$ANDROID_SIGNER_SHA256"
       - name: Encrypt for the work PC
         env:
           RECIPIENT: ${{ vars.ANDROID_ARTIFACT_RECIPIENT }}
         run: |
           cd "apps/android/build/$GITHUB_REF_NAME"
-          sha256sum -c 3yiddish-{app,engine}-android.apk.sha256
-          tar -cf - 3yiddish-{app,engine}-android.apk{,.sha256} |
+          sha256sum -c 3yiddish-app-android.apk.sha256
+          tar -cf - 3yiddish-app-android.apk 3yiddish-app-android.apk.sha256 |
             age -r "$RECIPIENT" -o "$RUNNER_TEMP/android.tar.age"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

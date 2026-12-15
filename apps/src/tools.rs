@@ -7,11 +7,7 @@ pub(super) fn finish(command: &mut Command) -> Result<Update> {
     Ok(Update::Report(output(command)?))
 }
 
-pub(super) fn output(command: &mut Command) -> Result<String> {
-    let result = command
-        .stderr(Stdio::piped())
-        .output()
-        .context("Unable to run the 3Yiddish companion")?;
+fn parse_output(result: &std::process::Output) -> Result<String> {
     if !result.status.success() {
         let errors = String::from_utf8_lossy(&result.stderr);
         let message = errors
@@ -21,6 +17,14 @@ pub(super) fn output(command: &mut Command) -> Result<String> {
         bail!("{}", message.chars().take(250).collect::<String>())
     }
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+}
+
+pub(super) fn output(command: &mut Command) -> Result<String> {
+    let result = command
+        .stderr(Stdio::piped())
+        .output()
+        .context("Unable to run the 3Yiddish companion")?;
+    parse_output(&result)
 }
 
 #[derive(Default, Clone)]
@@ -83,6 +87,37 @@ impl Install {
 }
 
 impl State {
+    fn pull_model(&self, u: &AppWindow) -> Result<()> {
+        let session = super::token().ok().flatten();
+        let mut cmd = companion()?.command();
+        cmd.args(["model", "pull"]);
+        if session.is_some() {
+            cmd.env("THREE_YIDDISH_TOKEN_STDIN", "1")
+                .stdin(Stdio::piped());
+        }
+        self.named_job(u, "Downloading model", async move {
+            tokio::task::spawn_blocking(move || {
+                let Some(tok) = session else {
+                    return finish(&mut cmd);
+                };
+                let mut child = cmd
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .context("Unable to run the 3Yiddish companion")?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(tok.as_bytes());
+                }
+                drop(tok);
+                let result = child
+                    .wait_with_output()
+                    .context("Unable to run the 3Yiddish companion")?;
+                Ok(Update::Report(parse_output(&result)?))
+            })
+            .await?
+        });
+        Ok(())
+    }
     fn tool(&self, u: &AppWindow, args: &[&str]) -> Result<()> {
         let mut cmd = companion()?.command();
         cmd.args(args);
@@ -171,11 +206,11 @@ impl State {
             "Download model" => panel(
                 u,
                 c,
-                "Download and activate the current public transcription model? The download can be several gigabytes.",
+                "Download and activate the latest transcription model? The download can be several gigabytes.",
                 "",
                 &["Download and activate", "Close"],
             ),
-            "Download and activate" => self.tool(u, &["model", "pull"])?,
+            "Download and activate" => self.pull_model(u)?,
             "Download chat" => panel(
                 u,
                 c,

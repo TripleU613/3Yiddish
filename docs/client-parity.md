@@ -45,7 +45,7 @@ The first column uses the exact Rust variant in src/main.rs, including hidden co
 | Chat | Wired | Mode → Local chat. Chat settings selects a model, shows the last reply JSON and clears context. Each session keeps its own conversation. Both clients send up to 11 prior turn pairs within the 16,000-character service limit. |
 | Doctor | Wired | Commands → Diagnostics shows local status and Full report displays the complete doctor JSON. Service → On-device AI also selects CPU/GPU. |
 | Serve | Wired | Service → On-device AI starts and stops a bundled CLI process on a private port. The existing service on loopback port 8793 remains available separately. Public bind settings stay in the CLI. |
-| Model | Wired | Service → Local tools → Models invokes companion status, list, use, install GGUF, pull, chat, rollback and remove. When signed in without `THREE_YIDDISH_MODEL_INDEX`, `model pull` uses the gated `GET /api/v1/models/latest` signed download (IP-bound, SHA-256 verified, resumable) before falling back to the legacy index when signed out; Account → Local model checks eligibility and version metadata. Install GGUF accepts an optional version name, display label and VAD file. Quantize GGUF runs the companion with a selected or typed preset and optional 3YIM matrix. Desktop needs a fresh path on a filesystem supporting hard links. Android stages inputs and output in private storage until Save GGUF or dismissal. Conversion leaves the active model unchanged. |
+| Model | Wired | Service → Local tools → Models invokes companion status, list, use, install GGUF, pull, chat, rollback and remove. When signed in without `THREE_YIDDISH_MODEL_INDEX`, `model pull` uses the gated `GET /api/v1/models/latest` signed download (IP-bound, SHA-256 verified, resumable) before falling back to the legacy index when signed out; Slint passes the active desktop or Android session token over a piped stdin (`THREE_YIDDISH_TOKEN_STDIN=1`, never in argv, env or disk) when downloading inside the app, and Account → Local model checks eligibility and version metadata. Install GGUF accepts an optional version name, display label and VAD file. Quantize GGUF runs the companion with a selected or typed preset and optional 3YIM matrix. Desktop needs a fresh path on a filesystem supporting hard links. Android stages inputs and output in private storage until Save GGUF or dismissal. Conversion leaves the active model unchanged. |
 | Dictate | Wired | Commands → Dictation → Desktop dictation starts the bundled CLI with the selected shortcut. Stop or closing the app ends its helper. Dictate into draft follows the speech service in the TUI and both Slint apps. Neither Android client inserts into other apps. |
 | Update | Wired | Commands → Update app and `3yiddish update --app` check for a complete native package. Download update → Save package or `--app --output FILE` checks the size and SHA-256. Installation needs OS confirmation. Standalone CLI self-update remains separate. |
 | Font | Wired | Commands → Install font previews and saves System (default) or Cousine for drafts, messages and captions. Desktop shares the choice with `3yiddish font --app status\|system\|cousine` on next launch. Android keeps it private. Plain `font` still installs the patched font only in Termux. |
@@ -194,15 +194,9 @@ adb -s "$ANDROID_SERIAL" install -r android/build/3Yiddish-debug.apk
 adb -s "$ANDROID_SERIAL" shell am start -W org.tripleu.yiddish/.MainActivity
 ```
 
-For a smaller debug-signed build on an ARM64 phone, run `./android/build.sh --compact arm64-v8a` from `apps/` and install `android/build/3Yiddish-Compact-debug.apk`. This compiles optimized native code and keeps the development signing identity. Use `--engine --compact arm64-v8a` for the optional companion. Use `x86_64` for an Intel emulator. Production signing still requires a universal build and a version tag.
+For a smaller debug-signed build on an ARM64 phone, run `./android/build.sh --compact arm64-v8a` from `apps/` and install `android/build/3Yiddish-Compact-debug.apk`. This compiles optimized native code and keeps the development signing identity. Use `x86_64` for an Intel emulator. Production signing still requires a universal build and a version tag.
 
-Hosted transcription, Live and Dictate require only the main APK. Local processing on an already running loopback server also works without the engine APK. The optional **3Yiddish Local Engine** contains the CLI and its C++ runtime. Install the matching build from the same signer, then open Service → On-device AI → Check again. Choose a model separately. The engine has no launcher, microphone permission or independent service. Uninstall it from Android Settings without removing the main app. Models and sessions remain in the main app's storage.
-
-```sh
-# From apps/, only for local tools and on-device inference
-./android/build.sh --engine
-adb -s "$ANDROID_SERIAL" install -r android/build/3Yiddish-Engine-debug.apk
-```
+The single APK includes the Slint app, the native CLI companion and its C++ runtime; model weights are downloaded separately inside the app.
 
 The script builds a local debug APK, verifies its signature and keeps its test signing key under the ignored build directory. Never distribute that key or ship a debug build. For the headless MCP render loop see [AGENTS.md](../AGENTS.md).
 
@@ -249,11 +243,11 @@ Closing the dialog hides the code and keeps the phone page active. Use the phone
 
 Settings → App updates offers manual checks and an optional auto-download. When enabled, the app checks after launch and daily while open, unless a verified package is already waiting. Closing the app discards the temporary package. Turning the setting off cancels background work. The standalone CLI checks on demand. Both clients read the first 100 public releases in the [GitHub releases API](https://docs.github.com/en/rest/releases/releases#list-releases). They select the highest stable `app-vMAJOR.MINOR.PATCH` with an uploaded package for this device. The app, shared client crate and Android version name must match. The standalone CLI has its own version. Keep the standalone CLI release as GitHub's latest release because the CLI updater uses that redirect.
 
-Package names for approved builds follow these patterns. Desktop packages include the CLI companion. Android supplies it as an optional, separately installed APK.
+Package names for approved builds follow these patterns. Each includes its matching CLI companion; model weights are downloaded separately inside the app.
 
 | OS | Package |
 | --- | --- |
-| Android | `3yiddish-app-android.apk` for arm64 and x86_64, optional `3yiddish-engine-android.apk` |
+| Android | `3yiddish-app-android.apk` for arm64 and x86_64 |
 | Linux | `3yiddish-app-linux-ARCH.AppImage` |
 | macOS | `3yiddish-app-macos-ARCH.pkg` |
 | Windows | `3yiddish-app-windows-ARCH.msi` |

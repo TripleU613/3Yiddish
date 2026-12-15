@@ -2,8 +2,9 @@
 use super::Command;
 use anyhow::Result;
 use std::path::PathBuf;
+use three_yiddish_client::Hosted;
 #[cfg(not(target_os = "android"))]
-use three_yiddish_client::{Hosted, field, file, ledger::format_credits};
+use three_yiddish_client::{field, file, ledger::format_credits};
 #[cfg(not(target_os = "android"))]
 use {
     anyhow::Context,
@@ -306,18 +307,38 @@ pub async fn dispatch(cmd: &Command) -> Result<bool> {
 }
 
 /// Request a gated Frontier v4 signed download when signed in and no custom model index is set.
-#[cfg(target_os = "android")]
-pub async fn try_gated_model() -> Result<Option<three_yiddish_client::GatedModel>> {
-    Ok(None)
+fn parse_token<R: std::io::Read>(reader: R) -> Result<Option<String>> {
+    use std::io::Read;
+    let mut raw = String::new();
+    reader.take(4097).read_to_string(&mut raw)?;
+    anyhow::ensure!(raw.len() <= 4096, "Session token exceeds limit");
+    let trimmed = raw.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
 /// Request a gated Frontier v4 signed download when signed in and no custom model index is set.
-#[cfg(not(target_os = "android"))]
+/// When `THREE_YIDDISH_TOKEN_STDIN=1` is passed by the Slint app, reads the active session token
+/// once from piped stdin (never argv/env/disk) so both Android and desktop apps can pull gated
+/// models without sharing the standalone CLI keyring entry.
 pub async fn try_gated_model() -> Result<Option<three_yiddish_client::GatedModel>> {
     if std::env::var_os("THREE_YIDDISH_MODEL_INDEX").is_some() {
         return Ok(None);
     }
-    let Some(token) = three_yiddish_client::desktop::token("cli").ok().flatten() else {
+    let from_stdin =
+        std::env::var_os("THREE_YIDDISH_TOKEN_STDIN").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let token = if from_stdin {
+        tokio::task::spawn_blocking(|| parse_token(std::io::stdin())).await??
+    } else {
+        #[cfg(not(target_os = "android"))]
+        {
+            three_yiddish_client::desktop::token("cli").ok().flatten()
+        }
+        #[cfg(target_os = "android")]
+        {
+            None
+        }
+    };
+    let Some(token) = token else {
         return Ok(None);
     };
     let hosted = Hosted::new(token)?.with_home(&three_yiddish::paths::home()?);
@@ -451,5 +472,17 @@ async fn interrupted_batch_keeps_completed_lines_and_protects_destination() -> R
     assert!(!partial.exists());
     fs::remove_file(dest)?;
     fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[test]
+fn parse_stdin_token_trims_and_bounds() -> Result<()> {
+    assert_eq!(
+        parse_token("  tok_123 \n".as_bytes())?,
+        Some("tok_123".into())
+    );
+    assert_eq!(parse_token(" \t\n".as_bytes())?, None);
+    let oversized = vec![b'a'; 4097];
+    assert!(parse_token(oversized.as_slice()).is_err());
     Ok(())
 }
