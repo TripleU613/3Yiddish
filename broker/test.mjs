@@ -1448,4 +1448,12 @@ test("Link submissions, URL/ZIP dedupe, user submission status, admin inbox/expo
   const notify = await (await f.call("admin/users/801/notify", { title: "Thanks", message: "Appreciate the audio!" }, undefined, { headers: agent })).json();
   assert.equal(notify.sent, true);
   assert.equal(pms.length, 2);
+
+  // 7. Preserve required Dropbox rlkey (while stripping dl) and Mega decryption #fragment
+  const u2 = await f.signIn("desktop", { external_id: "802", username: "Contributor2", trust_level: "1" });
+  const lDb = await (await f.call("contribute/link", { url: "https://www.dropbox.com/scl/fi/abc/shiur.zip?rlkey=keep123&dl=0" }, u2.token)).json();
+  assert.equal(lDb.normalized_url, "https://www.dropbox.com/scl/fi/abc/shiur.zip?rlkey=keep123");
+  assert.equal((await f.call("contribute/link", { url: "https://www.dropbox.com/scl/fi/abc/shiur.zip?rlkey=keep123&dl=1" }, u2.token)).status, 409);
+  const lMega = await (await f.call("contribute/link", { url: "https://mega.nz/file/abc123#decKeyXYZ" }, u2.token)).json();
+  assert.equal(lMega.normalized_url, "https://mega.nz/file/abc123#decKeyXYZ");
 });

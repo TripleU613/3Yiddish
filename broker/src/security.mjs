@@ -88,7 +88,7 @@ export function sanitizeUserNote(raw, maxLen = 1000) {
 }
 
 const TRACKING_PARAMS = new Set([
-  "fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "si", "feature", "pp", "usp", "rlkey", "dl",
+  "fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "si", "feature", "pp", "usp", "dl",
 ]);
 
 // Validates & canonicalizes a user-submitted public https:// media link for deduplication.
@@ -117,7 +117,10 @@ export function normalizeMediaUrl(raw) {
     return null;
   }
   u.hostname = host;
-  u.hash = "";
+  // Preserve fragment on Mega links where # holds the decryption key.
+  if (host !== "mega.nz" && !host.endsWith(".mega.nz") && host !== "mega.co.nz") {
+    u.hash = "";
+  }
   if (u.port === "443") u.port = "";
 
   // Canonicalize YouTube watch / youtu.be / shorts URLs to identical watch?v=<id>
