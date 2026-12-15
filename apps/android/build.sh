@@ -18,7 +18,7 @@ if [[ ${1:-} == --compact ]]; then
     profile=compact
     shift
 elif [[ ${1:-} == --release ]]; then
-    tag=${2:?Pass an app-vMAJOR.MINOR.PATCH tag}
+    tag=${2:?Pass a vMAJOR.MINOR.PATCH tag}
     python3 android/version.py "$tag" >/dev/null
     shift 2
     if (( $# )); then echo "Release APKs require both architectures" >&2; exit 2; fi

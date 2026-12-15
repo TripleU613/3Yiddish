@@ -42,7 +42,7 @@ def check_contents(apk, abis=("arm64-v8a", "x86_64")):
 
 def inspect(apk, tag, code):
     badging = run(TOOLS / "aapt", "dump", "badging", apk)
-    expected = f"package: name='org.tripleu.yiddish' versionCode='{code}' versionName='{tag[5:]}'"
+    expected = f"package: name='org.tripleu.yiddish' versionCode='{code}' versionName='{tag[1:]}'"
     if not badging.startswith(expected) or "application-debuggable" in badging:
         raise SystemExit("Refusing mismatched or debuggable APK")
     check_contents(apk)

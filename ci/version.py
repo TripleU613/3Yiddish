@@ -32,7 +32,6 @@ def main(scope):
             continue
         tag = "v" + ".".join(map(str, current))
         if scope == "android":
-            tag = "app-" + tag
             if (
                 os.getenv("GITHUB_REF_TYPE") != "tag"
                 or os.getenv("GITHUB_REF_NAME") != tag

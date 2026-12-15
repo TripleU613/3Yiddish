@@ -243,7 +243,7 @@ for path in ("src/update.rs", "apps/src/updates.rs", "apps/src/auto_update.rs"):
     if "updates::check()" not in source or ".download(" not in source:
         errors.append(f"{path} must use the shared app release check and download")
 versions = [re.search(r'^version = "([^"]+)"', read(path), re.M).group(1)
-            for path in ("crates/client/Cargo.toml", "apps/Cargo.toml")]
+            for path in ("Cargo.toml", "crates/client/Cargo.toml", "apps/Cargo.toml")]
 versions.append(re.search(r'android:versionName="([^"]+)"',
                           read("apps/android/AndroidManifest.xml")).group(1))
 mac = mac_metadata()
@@ -251,9 +251,9 @@ versions.extend((mac["CFBundleShortVersionString"], mac["CFBundleVersion"]))
 if mac["CFBundleExecutable"] != "3yiddish" or not mac.get("NSMicrophoneUsageDescription", "").strip():
     errors.append("Keep the Mac launcher and microphone purpose in the app bundle")
 if len(set(versions)) != 1:
-    errors.append(f"Keep app, client, Android and macOS versions together: {versions}")
+    errors.append(f"Keep CLI, app, client, Android and macOS versions together: {versions}")
 try:
-    android_version("app-v" + versions[0])
+    android_version("v" + versions[0])
 except ValueError as exc:
     errors.append(str(exc))
 dictation = read("crates/client/src/dictation.rs")

@@ -241,7 +241,7 @@ Closing the dialog hides the code and keeps the phone page active. Use the phone
 
 ### Native app updates
 
-Settings → App updates offers manual checks and an optional auto-download. When enabled, the app checks after launch and daily while open, unless a verified package is already waiting. Closing the app discards the temporary package. Turning the setting off cancels background work. The standalone CLI checks on demand. Both clients read the first 100 public releases in the [GitHub releases API](https://docs.github.com/en/rest/releases/releases#list-releases). They select the highest stable `app-vMAJOR.MINOR.PATCH` with an uploaded package for this device. The app, shared client crate and Android version name must match. The standalone CLI has its own version. Keep the standalone CLI release as GitHub's latest release because the CLI updater uses that redirect.
+Settings → App updates offers manual checks and an optional auto-download. When enabled, the app checks after launch and daily while open, unless a verified package is already waiting. Closing the app discards the temporary package. Turning the setting off cancels background work. The standalone CLI checks on demand. Both clients read the first 100 public releases in the [GitHub releases API](https://docs.github.com/en/rest/releases/releases#list-releases). They select the highest stable `vMAJOR.MINOR.PATCH` with an uploaded package for this device. The CLI, app, shared client crate, Android and macOS versions must match on the same `vX.Y.Z` GitHub release (marked latest so `install.sh` and the CLI updater resolve it too).
 
 Package names for approved builds follow these patterns. Each includes its matching CLI companion; model weights are downloaded separately inside the app.
 
@@ -249,9 +249,9 @@ Package names for approved builds follow these patterns. Each includes its match
 | --- | --- |
 | Android | `3yiddish-app-android.apk` for arm64 and x86_64 |
 | Linux | `3yiddish-app-linux-ARCH.AppImage` |
-| macOS | `3yiddish-app-macos-ARCH.pkg` |
-| Windows | `3yiddish-app-windows-ARCH.msi` |
+| macOS | `3yiddish-app-macos-ARCH.pkg` (signed/notarized) or portable unsigned `3yiddish-app-macos-ARCH.zip` |
+| Windows | `3yiddish-app-windows-ARCH.msi` (Authenticode-signed) or portable unsigned `3yiddish-app-windows-ARCH.zip` |
 
 ARCH is Rust's `x86_64` or `aarch64`. The reader requires the GitHub asset digest and a published size up to 512 MiB. It streams into temporary storage and checks both before offering a save. The digest checks integrity against GitHub metadata. Package signing and OS verification remain necessary. On Linux the managed `~/.local/bin/3yiddish-app` AppImage can be replaced on approval and takes effect at the next launch. Other Linux builds and Android offer Save package. Windows and macOS can launch the system installer on approval. The CLI output path must be new and on a filesystem supporting hard links.
 
-The [website build](../web/README.md) uses the same names for installer scripts and direct downloads. The current release workflow builds only standalone CLI assets. The [Android release procedure](client-ci.md#private-android-release-rehearsal) builds a local universal APK and separates disposable test signing from the approved signing key. Production signing, publication and an end-to-end upgrade from the previous signed app require operator approval. Never publish a debug APK or build containing the MCP inspector.
+The [website build](../web/README.md) uses the same signed/approved names (`AppImage`, `msi`, `pkg`, `apk`) for installer scripts and direct downloads; unsigned portable desktop `.zip` archives are attached only on GitHub Releases and do not bypass `install/app.sh` or `install/app.ps1` signature checks. The [Android release procedure](client-ci.md#private-android-release-rehearsal) builds a local universal APK and separates disposable test signing from the approved signing key. Production signing, publication and an end-to-end upgrade from the previous signed app require operator approval. Never publish a debug APK or build containing the MCP inspector.

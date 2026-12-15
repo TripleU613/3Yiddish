@@ -10,10 +10,10 @@ export function packages(releases) {
       release.draft !== false ||
       release.prerelease !== false ||
       typeof tag !== 'string' ||
-      !/^app-v\d+\.\d+\.\d+$/.test(tag)
+      !/^v\d+\.\d+\.\d+$/.test(tag)
     )
       continue
-    const version = tag.slice(5).split('.').map(Number)
+    const version = tag.slice(1).split('.').map(Number)
     if (!version.every(Number.isSafeInteger)) continue
     for (const { name, digest, size, state } of release.assets ?? []) {
       if (state !== 'uploaded' || typeof name !== 'string') continue

@@ -1619,7 +1619,7 @@ test("Owner-only dynamic config, encrypted secrets, scoped agent tokens, lockout
     "admin/config",
     {
       app_releases_json: [
-        { name: "3yiddish-app-linux-x86_64.AppImage", tag: "app-v0.8.0", os: "linux", arch: "x86_64", size: 12345, hash: fakeHash },
+        { name: "3yiddish-app-linux-x86_64.AppImage", tag: "v0.9.0", os: "linux", arch: "x86_64", size: 12345, hash: fakeHash },
       ],
     },
     undefined,
@@ -1629,7 +1629,7 @@ test("Owner-only dynamic config, encrypted secrets, scoped agent tokens, lockout
   const shRes = await worker.fetch(new Request("https://3yiddish.tripleu.org/install-app.sh"), f.env);
   assert.equal(shRes.status, 200);
   const shText = await shRes.text();
-  assert.ok(shText.includes("app-v0.8.0") && shText.includes(fakeHash));
+  assert.ok(shText.includes("v0.9.0") && shText.includes(fakeHash));
   // Windows asset not listed -> strict 404
   const psRes = await worker.fetch(new Request("https://3yiddish.tripleu.org/install-app.ps1"), f.env);
   assert.equal(psRes.status, 404);

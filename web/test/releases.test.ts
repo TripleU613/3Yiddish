@@ -16,14 +16,14 @@ const asset = {
 const release = {
   draft: false,
   prerelease: false,
-  tag_name: 'app-v1.10.0',
+  tag_name: 'v1.10.0',
   assets: [asset],
 }
 test('only pinned stable native packages, newest per device', () => {
   const files = packages([
     release,
-    { ...release, tag_name: 'app-v1.9.0' },
-    { ...release, tag_name: 'app-v2.1.0', draft: true },
+    { ...release, tag_name: 'v1.9.0' },
+    { ...release, tag_name: 'v2.1.0', draft: true },
   ])
   assert.equal(files.length, 1)
   assert.equal(files[0].tag, release.tag_name)
@@ -31,7 +31,7 @@ test('only pinned stable native packages, newest per device', () => {
     installers(
       packages([
         { ...release, prerelease: true },
-        { ...release, tag_name: 'v3.2.1' },
+        { ...release, tag_name: '3.2.1' },
       ]),
     ),
     {},
@@ -104,7 +104,7 @@ test('Android exposes only the stable universal APK, without desktop scripts', (
   const files = packages([
     { ...release, assets: [name, 'unsigned.apk', '3Yiddish-debug.apk', 'rehearsal-only.apk']
       .map(name => ({ ...asset, name })) },
-    { ...release, tag_name: 'app-v1.11.0', prerelease: true, assets: [{ ...asset, name }] },
+    { ...release, tag_name: 'v1.11.0', prerelease: true, assets: [{ ...asset, name }] },
   ])
   assert.deepEqual(files, [{
     name, tag: release.tag_name, os: 'android', arch: 'universal',

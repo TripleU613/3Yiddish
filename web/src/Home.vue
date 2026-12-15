@@ -96,7 +96,7 @@ onMounted(async () => {
           Boolean(r) &&
           typeof r === 'object' &&
           typeof (r as AppRelease).name === 'string' &&
-          /^app-v\d+\.\d+\.\d+$/.test(String((r as AppRelease).tag ?? '')) &&
+          /^v\d+\.\d+\.\d+$/.test(String((r as AppRelease).tag ?? '')) &&
           /^(linux|windows|macos|android)$/.test(String((r as AppRelease).os ?? '')) &&
           typeof (r as AppRelease).arch === 'string' &&
           Number.isSafeInteger((r as AppRelease).size) &&
@@ -336,7 +336,7 @@ function command(windows: boolean) {
                 >↓ {{ file.name }}</a
               >
               <span dir="ltr"
-                >{{ file.tag.slice(5) }} ·
+                >{{ file.tag.slice(1) }} ·
                 {{ (file.size / 1048576).toFixed(1) }} MiB</span
               >
               <details>

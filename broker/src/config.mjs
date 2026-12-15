@@ -247,7 +247,7 @@ export function parseValidatedReleases(raw) {
     const arch = String(item.arch || "");
     const size = Number(item.size);
     const hash = String(item.hash || "").toLowerCase();
-    if (!/^app-v\d+\.\d+\.\d+$/.test(tag)) return null;
+    if (!/^v\d+\.\d+\.\d+$/.test(tag)) return null;
     if (name === "3yiddish-app-android.apk") {
       if (os !== "android" || arch !== "universal") return null;
     } else {
@@ -435,7 +435,7 @@ export async function validateAndSerializeConfigValue(key, rawVal, env) {
     }
     case "releases": {
       const parsed = parseValidatedReleases(rawVal);
-      if (!parsed) return { ok: false, error: `${key} must be a valid array of verified app-vX.Y.Z release assets.` };
+      if (!parsed) return { ok: false, error: `${key} must be a valid array of verified vX.Y.Z release assets.` };
       return { ok: true, stored: JSON.stringify(parsed), display: parsed };
     }
     case "str": {
