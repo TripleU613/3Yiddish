@@ -538,7 +538,10 @@ impl Hub {
                 self.panel = Some(Panel::new("Submissions", "Submitting dispute…"));
                 self.launch(
                     async move {
-                        let st = connected().await?.dispute_submission(&sub_id, &note).await?;
+                        let st = connected()
+                            .await?
+                            .dispute_submission(&sub_id, &note)
+                            .await?;
                         Ok(Reply::Message(format!("Dispute recorded ({st}).")))
                     },
                     false,

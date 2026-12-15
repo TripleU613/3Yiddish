@@ -485,8 +485,11 @@ pub fn pull_gated(
         &[manifest],
         None,
         &mut |_file, part, progress| {
-            download(signed_url, part, size, progress)
-                .map_err(|_| anyhow::anyhow!("Model download interrupted. Re-run `3yiddish model pull` to resume."))
+            download(signed_url, part, size, progress).map_err(|_| {
+                anyhow::anyhow!(
+                    "Model download interrupted. Re-run `3yiddish model pull` to resume."
+                )
+            })
         },
         progress,
     )

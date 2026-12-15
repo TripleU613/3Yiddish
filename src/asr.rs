@@ -349,7 +349,7 @@ impl Engine {
             Kind::Whisper(w) => w.transcribe(pcm, &preview),
             #[cfg(feature = "omni")]
             Kind::Omni(o) => o.transcribe(pcm),
-            Kind::Frontier(f) => f.transcribe(pcm),
+            Kind::Frontier(f) => f.transcribe_progress(pcm, &preview),
         }?;
         // A lone mark (".") on noise is nothing heard.
         Ok(if text.chars().any(char::is_alphanumeric) {

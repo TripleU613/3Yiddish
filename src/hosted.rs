@@ -34,10 +34,7 @@ pub enum Contribution {
     /// List your ZIP and link submissions with status, reviewer notes and awards.
     Status,
     /// Submit a single appeal note for a rejected submission.
-    Dispute {
-        submission_id: String,
-        note: String,
-    },
+    Dispute { submission_id: String, note: String },
 }
 
 #[cfg(target_os = "android")]
