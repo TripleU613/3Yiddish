@@ -237,7 +237,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_review_clip.add_argument("--reason", default=None)
     p_review_clip.add_argument("--keep-audio", action="store_true")
 
-    p_export = sub.add_parser("export-clips", help="GET /api/v1/admin/clips/export")
+    p_export = sub.add_parser("export-clips", help="GET /api/v1/admin/export/clips")
     p_export.add_argument("--status", default="consensus")
     p_export.add_argument("--since", type=int, default=0)
     p_export.add_argument("--limit", type=int, default=500)
@@ -396,7 +396,7 @@ def _dispatch(args: argparse.Namespace, admin_key: str) -> object:
     if cmd == "export-clips":
         return call(
             "GET",
-            "/api/v1/admin/clips/export",
+            "/api/v1/admin/export/clips",
             query={"status": args.status, "since": args.since, "limit": args.limit},
         )
 
