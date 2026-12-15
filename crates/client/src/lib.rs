@@ -33,12 +33,25 @@ pub enum Operation {
 
 impl Operation {
     pub fn resolve(mode: &str, audio: bool) -> Self {
+        Self::resolve_for(mode, audio, "")
+    }
+
+    /// Auto-detect Yiddish vs English text direction in the default mode:
+    /// text with Hebrew letters translates to English; otherwise to Yiddish.
+    pub fn resolve_for(mode: &str, audio: bool, text: &str) -> Self {
         match (mode, audio) {
             ("Chat", _) => Self::Chat,
             ("Speech to English", true) => Self::SpeechEnglish,
             (_, true) => Self::Transcribe,
             ("English to Yiddish", false) => Self::TextYiddish,
-            (_, false) => Self::TextEnglish,
+            ("Yiddish to English", false) => Self::TextEnglish,
+            (_, false) => {
+                if has_hebrew(text) || text.trim().is_empty() {
+                    Self::TextEnglish
+                } else {
+                    Self::TextYiddish
+                }
+            }
         }
     }
 
@@ -51,6 +64,11 @@ impl Operation {
             Self::TextYiddish => "English to Yiddish",
         }
     }
+}
+
+pub fn has_hebrew(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '\u{0590}'..='\u{05ff}' | '\u{fb1d}'..='\u{fb4f}'))
 }
 
 pub const TERMINAL_SHARING: &str = "What you transcribe here, your recordings and files with the text the \
@@ -612,6 +630,11 @@ pub struct Notification {
     pub read_at: Option<i64>,
     #[serde(default)]
     pub created_at: i64,
+}
+impl Notification {
+    pub fn date_label(&self) -> String {
+        ledger::date(self.created_at)
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]

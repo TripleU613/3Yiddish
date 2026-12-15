@@ -30,6 +30,7 @@ fn matches_alias(action: &str, label: &str, query: &str) -> bool {
         "Submit link" => "contribute url youtube dropbox drive mega link earn",
         "My submissions" => "contribute status zip link review dispute appeal",
         "Local model" => "frontier v4 download gguf weights offline",
+        "Models" => "offline local model gguf",
         "Credit history" => "credits ledger transactions usage daily audio limit",
         "Devices" => "sessions",
         "Hosted privacy" => "telemetry diagnostics consent model sharing training",
@@ -149,58 +150,68 @@ impl State {
                 let [here, other] = session.search_sides(&label, &query);
                 for (show, chat) in [(here, session.chatting), (other, !session.chatting)] {
                     if show {
-                        let side = if chat { "Chat" } else { "Transcribe" };
+                        let kind = if chat { "chat" } else { "transcribe" };
+                        let side = if !super::CHAT_AVAILABLE {
+                            ""
+                        } else if chat {
+                            "Chat"
+                        } else {
+                            "Transcribe"
+                        };
                         let title = if i == self.index && chat == session.chatting {
                             format!("✓  {label}")
                         } else {
                             label.clone()
                         };
-                        add(
-                            &title,
-                            side,
-                            &format!("Session {number} {}", side.to_lowercase()),
-                            true,
-                        );
+                        add(&title, side, &format!("Session {number} {kind}"), true);
                     }
                 }
             }
         } else if page == "Settings" {
+            let offline_action = if cfg!(target_os = "android") {
+                "Local model"
+            } else {
+                "Models"
+            };
             for (label, action) in [
                 (format!("Mode · {}", u.get_mode()), "Mode"),
                 (format!("Service · {}", u.get_service()), "Service"),
-                ("Account and credits".into(), "Account"),
-                ("Devices".into(), "Devices"),
-                ("Hosted privacy".into(), "Hosted privacy"),
-                ("Sharing settings · local recordings".into(), "Sharing"),
+                ("Offline model".into(), offline_action),
+                ("Privacy".into(), "Hosted privacy"),
                 ("Local history".into(), "Local history"),
-                ("Reading font".into(), "Reading font"),
-                (
-                    if u.get_rain() {
-                        "Turn off Yiddish rain"
-                    } else {
-                        "Resume Yiddish rain"
-                    }
-                    .into(),
-                    "Toggle wallpaper",
-                ),
                 ("Chat settings".into(), "Chat settings"),
                 ("Compute · CPU / GPU".into(), "Compute settings"),
-                ("Switch model".into(), "Switch model"),
                 ("App updates".into(), "App updates"),
-                ("About 3Yiddish".into(), "About 3Yiddish"),
             ] {
-                if (cfg!(target_os = "android")
-                    && matches!(action, "Chat settings" | "Compute settings"))
-                    || (query.is_empty() && matches!(action, "Devices" | "Hosted privacy"))
+                if cfg!(target_os = "android")
+                    && matches!(action, "Chat settings" | "Compute settings")
                 {
                     continue;
                 }
                 add(&label, "", action, false);
-                if action == "Account" && !query.is_empty() {
-                    for (title, target) in credit_links {
-                        add(title, "", target, false);
-                    }
+            }
+            if !query.is_empty() {
+                add("Account and credits", "", "Account", false);
+                for (title, target) in credit_links {
+                    add(title, "", target, false);
                 }
+                add("Devices", "", "Devices", false);
+                add("Sharing settings · local recordings", "", "Sharing", false);
+                add("Reading font", "", "Reading font", false);
+                add(
+                    if u.get_rain() {
+                        "Turn off Yiddish rain"
+                    } else {
+                        "Resume Yiddish rain"
+                    },
+                    "",
+                    "Toggle wallpaper",
+                    false,
+                );
+                if !cfg!(target_os = "android") {
+                    add("Switch model", "", "Switch model", false);
+                }
+                add("About 3Yiddish", "", "About 3Yiddish", false);
             }
         } else {
             add(
@@ -459,7 +470,10 @@ impl State {
                 _ => {
                     self.command(u, &action)?;
                     if from_settings && !u.get_panel().is_empty() && u.get_panel() != "Settings" {
-                        u.set_back_target("Settings".into());
+                        if self.back_stack.last().map(String::as_str) != Some("Settings") {
+                            self.back_stack.push("Settings".into());
+                        }
+                        self.sync_back(u);
                     }
                 }
             }

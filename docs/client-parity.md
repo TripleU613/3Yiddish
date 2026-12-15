@@ -4,7 +4,7 @@ The shared crate owns the Worker protocol, broker flow and local service request
 
 ## Finding controls
 
-In the Slint composer, + opens attachments and the layers dropdown changes mode. Tap the mic to record, tap Live for captions using the selected speech service, or slide between them and release. Hold Live for Live Reader. Send appears while typing. On narrow screens, the mode and Live controls use icons.
+In the Slint composer, + opens attachments. On desktop the mode dropdown selects Auto (Transcribe), Speech to English, Local chat, or an explicit translation direction; on Android it stays hidden unless Speech to English is active (shown as a removable `EN ×` pill), and audio review includes a 1-tap `YI`/`EN` toggle. Tap the single microphone button to record, or hold or slide left for Live Captions (Live Reader remains on F9 and in Commands). Send replaces the microphone while typing. Text sends keep the composer visible and display a skeleton reply bubble; audio submissions and finishing captions swap the review row for an inline progress bar and stop button.
 
 Keep the mobile header to one row. Check that recording, Live, finishing captions, long activity names and sharing leave the divider fixed when the window size is unchanged. Test with the keyboard open and in landscape. Keep elapsed time and Stop reachable when status text is truncated.
 
@@ -16,7 +16,7 @@ In Slint, New chat opens a fresh session in Chat. New session starts in Transcri
 
 ### What Send does in Slint
 
-Outside Local chat the submitted content determines the request. With a text draft, Send translates Yiddish to English unless English to Yiddish is selected. An attached file or recording is transcribed, except in Speech to English mode. In Local chat a typed message goes to the local chat model. The mode control reflects the pending request. Older imported text has no trustworthy operation metadata, so the app leaves it unlabeled.
+Outside Local chat the submitted content determines the request. With a text draft in the default Transcribe mode, Send auto-detects direction via `Operation::resolve_for` (text with Hebrew letters translates to English; otherwise to Yiddish), while explicit `Yiddish to English` and `English to Yiddish` modes still override it. An attached file or recording is transcribed, except in Speech to English mode. In Local chat a typed message goes to the local chat model. Older imported text has no trustworthy operation metadata, so the app leaves it unlabeled.
 
 The desktop TUI starts on Hosted. Use Service and modes or start with `3yiddish tui --local` for the companion. See [terminal controls](TUI.md#hosted-or-local). Press Escape or use the stop square to stop waiting and discard partial and late replies. The original take returns to review. In narrow panes, Menu opens the same commands as the logo, Ctrl+K or slash on an empty draft. tmux and GNU Screen default to text controls. Set `THREE_YIDDISH_GRAPHICS=auto` to probe for images through passthrough, or `THREE_YIDDISH_GRAPHICS=text` to skip image probing in any terminal.
 

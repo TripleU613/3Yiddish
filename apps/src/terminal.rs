@@ -25,10 +25,8 @@ pub fn bind(ui: &AppWindow) -> impl FnMut(&AppWindow) + use<> {
     ui.global::<super::Terminal>()
         .set_chat_available(super::CHAT_AVAILABLE);
     // Cover Hebrew marks, Yiddish ligatures and presentation forms even in mixed LTR text.
-    ui.global::<super::Terminal>().on_has_hebrew(|text| {
-        text.chars()
-            .any(|c| matches!(c, '\u{0590}'..='\u{05ff}' | '\u{fb1d}'..='\u{fb4f}'))
-    });
+    ui.global::<super::Terminal>()
+        .on_has_hebrew(|text| three_yiddish_client::has_hebrew(text.as_str()));
     ui.global::<super::Terminal>()
         .on_artwork(|name, ink, fill| {
             image(match name.as_str() {
@@ -257,6 +255,16 @@ fn cell(x: u16, y: u16, glyph: Symbol, tint: Color) -> Cell {
         tint,
     }
 }
+fn put_cell(buf: &mut Vec<Cell>, next: Cell) {
+    if let Some(existing) = buf
+        .iter_mut()
+        .find(|c| c.col == next.col && c.row == next.row)
+    {
+        *existing = next;
+    } else {
+        buf.push(next);
+    }
+}
 pub(super) fn noise(a: u64, b: u64) -> u64 {
     let mut x = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     x ^= x >> 31;
@@ -429,9 +437,10 @@ impl Field {
         let gain = if quiet { 0.44 } else { 1. };
         // Each group owns a lane with a one-cell gutter. Independent phases and
         // periods keep the distribution even on both narrow and ultrawide panes.
-        for lane in 0..area.width.div_ceil(5) {
+        let step: u16 = if area.width < 48 { 4 } else { 5 };
+        for lane in 0..area.width.div_ceil(step) {
             let seed = noise(u64::from(lane), 131);
-            let x = lane * 5 + u16::try_from(seed % 4).unwrap_or_default();
+            let x = lane * step + u16::try_from(seed % u64::from(step - 1)).unwrap_or_default();
             if x >= area.width {
                 continue;
             }
@@ -469,10 +478,10 @@ impl Field {
                 let strength = gain
                     * edge
                     * fade
-                    * ((if near { 0.265 } else { 0.125 })
-                        + swell * 0.075
-                        + crest * 0.23
-                        + pulse * 0.20);
+                    * ((if near { 0.32 } else { 0.15 })
+                        + swell * 0.08
+                        + crest * 0.28
+                        + pulse * 0.22);
                 if strength < 0.055 {
                     continue;
                 }
@@ -489,7 +498,7 @@ impl Field {
                 ));
             }
         }
-        if !quiet && !phone && area.width >= 40 && area.height >= 7 {
+        if !quiet && area.width >= 20 && area.height >= 7 {
             self.words(buf, area, t);
         }
     }
@@ -500,6 +509,8 @@ impl Field {
         // them back into the rain. Stagger across panes wider than 120 columns.
         let lanes = (area.width / 64).clamp(1, 3);
         let span = area.width / lanes;
+        let reach = (span / 2).clamp(10, 32);
+        let reach_f = f32::from(reach);
         for lane in 0..lanes {
             let time = t + 1.6 + f32::from(lane) * 2.15;
             let phase = time % 6.4;
@@ -511,21 +522,25 @@ impl Field {
                 u64::from(lane) + 37,
             );
             let word = WORDS[usize::try_from(seed % WORDS.len() as u64).unwrap_or_default()];
+            let word_len = word.graphemes(true).count() as u16;
+            let min_right = word_len + 2;
+            let max_right = span.saturating_sub(3).max(min_right);
             let right = area.x
                 + lane * span
-                + 13
-                + u16::try_from((seed >> 10) % u64::from(span - 19)).unwrap_or_default();
+                + min_right
+                + u16::try_from((seed >> 10) % u64::from(max_right - min_right + 1))
+                    .unwrap_or_default();
             let y = area.y
                 + 2
                 + u16::try_from((seed >> 22) % u64::from(area.height - 4)).unwrap_or_default();
-            let left = right + 1 - word.graphemes(true).count() as u16;
+            let left = right + 1 - word_len;
             let start = area.x + lane * span;
             let amplitude = (f32::from(area.height) * 0.13).min(3.5);
             // The two wings of the wave use the same advancing phase. Cross-fade
             // across adjacent rows so a slow wave never snaps by a full cell.
             for x in start..start + span {
                 let distance = x.abs_diff(x.clamp(left, right));
-                if !(2..=32).contains(&distance) {
+                if !(2..=reach).contains(&distance) {
                     continue;
                 }
                 let d = f32::from(distance);
@@ -535,7 +550,7 @@ impl Field {
                     * smooth((4.6 - phase) / 0.8)
                     * smooth((travel + 0.2) / 1.2)
                     * smooth((4.5 - travel) / 1.7)
-                    * smooth((32. - d) / 23.);
+                    * smooth((reach_f - d) / (reach_f * 0.72));
                 if glow < 0.08 {
                     continue;
                 }
@@ -561,7 +576,7 @@ impl Field {
                         '·'
                     };
                     let color = self.tint(intensity * (0.24 + 0.23 * crest), crest, 0.36 * crest);
-                    buf.push(cell(x, row, Symbol::Letter(glyph), color));
+                    put_cell(buf, cell(x, row, Symbol::Letter(glyph), color));
                 }
             }
             for (i, letter) in word.graphemes(true).enumerate() {
@@ -572,16 +587,19 @@ impl Field {
                     continue;
                 }
                 let glint = (1. - (age - 0.52).abs() * 2.).max(0.);
-                buf.push(cell(
-                    right - i,
-                    y,
-                    Symbol::Cluster(letter),
-                    self.tint(
-                        strength * (0.48 + glint * 0.20),
-                        0.4 + glint * 0.6,
-                        glint * 0.28,
+                put_cell(
+                    buf,
+                    cell(
+                        right - i,
+                        y,
+                        Symbol::Cluster(letter),
+                        self.tint(
+                            strength * (0.48 + glint * 0.20),
+                            0.4 + glint * 0.6,
+                            glint * 0.28,
+                        ),
                     ),
-                ));
+                );
             }
         }
     }
@@ -641,6 +659,26 @@ fn rain_preserves_yiddish_marks_at_desktop_and_phone_scales() {
             atlas.glyph("אַ").to_rgba8().unwrap().as_slice()
         );
         assert_eq!(atlas.images.len(), 2);
+        let field = Field::new([14, 16, 24], [126, 166, 255], [250, 120, 151]);
+        for (width, height, phone) in [(80, 24, false), (35, 30, true), (20, 10, true)] {
+            let mut cells = Vec::new();
+            field.paint(
+                &mut cells,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                1.5,
+                &[],
+                false,
+                phone,
+            );
+            let mut seen = std::collections::HashSet::new();
+            assert!(cells.iter().all(|c| seen.insert((c.col, c.row))));
+            assert!(cells.iter().any(|c| matches!(c.glyph, Symbol::Cluster(_))));
+        }
     }
 }
 

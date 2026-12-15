@@ -181,7 +181,7 @@ impl Field {
                     .set_fg(self.tint(strength, crest, pulse));
             }
         }
-        if !quiet && !phone && area.width >= 40 && area.height >= 7 {
+        if !quiet && area.width >= 20 && area.height >= 7 {
             self.words(buf, area, t);
         }
     }
@@ -192,6 +192,8 @@ impl Field {
         // them back into the rain. Stagger across panes wider than 120 columns.
         let lanes = (area.width / 64).clamp(1, 3);
         let span = area.width / lanes;
+        let reach = (span / 2).clamp(10, 32);
+        let reach_f = f32::from(reach);
         for lane in 0..lanes {
             let time = t + 1.6 + f32::from(lane) * 2.15;
             let phase = time % 6.4;
@@ -203,21 +205,25 @@ impl Field {
                 u64::from(lane) + 37,
             );
             let word = WORDS[usize::try_from(seed % WORDS.len() as u64).unwrap_or_default()];
+            let word_len = super::sat_u16(word.graphemes(true).count());
+            let min_right = word_len + 2;
+            let max_right = span.saturating_sub(3).max(min_right);
             let right = area.x
                 + lane * span
-                + 13
-                + u16::try_from((seed >> 10) % u64::from(span - 19)).unwrap_or_default();
+                + min_right
+                + u16::try_from((seed >> 10) % u64::from(max_right - min_right + 1))
+                    .unwrap_or_default();
             let y = area.y
                 + 2
                 + u16::try_from((seed >> 22) % u64::from(area.height - 4)).unwrap_or_default();
-            let left = right + 1 - super::sat_u16(word.graphemes(true).count());
+            let left = right + 1 - word_len;
             let start = area.x + lane * span;
             let amplitude = (f32::from(area.height) * 0.13).min(3.5);
             // The two wings of the wave use the same advancing phase. Cross-fade
             // across adjacent rows so a slow wave never snaps by a full cell.
             for x in start..start + span {
                 let distance = x.abs_diff(x.clamp(left, right));
-                if !(2..=32).contains(&distance) {
+                if !(2..=reach).contains(&distance) {
                     continue;
                 }
                 let d = f32::from(distance);
@@ -227,7 +233,7 @@ impl Field {
                     * smooth((4.6 - phase) / 0.8)
                     * smooth((travel + 0.2) / 1.2)
                     * smooth((4.5 - travel) / 1.7)
-                    * smooth((32. - d) / 23.);
+                    * smooth((reach_f - d) / (reach_f * 0.72));
                 if glow < 0.08 {
                     continue;
                 }

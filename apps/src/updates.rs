@@ -81,17 +81,12 @@ impl State {
     }
 
     pub(super) fn update_detail(&self) -> String {
-        format!(
-            "3Yiddish {} · {}\n{}\n\nCheck GitHub on launch and daily while open. New versions download in the background. You choose when to install.",
-            updates::APP_VERSION,
-            match std::env::consts::OS {
-                "macos" => "macOS",
-                "windows" => "Windows",
-                "android" => "Android",
-                _ => "Linux",
-            },
-            self.automatic.status()
-        )
+        let status = self.automatic.status();
+        if status.starts_with("Auto-download is ") {
+            format!("v{}", updates::APP_VERSION)
+        } else {
+            format!("v{} · {status}", updates::APP_VERSION)
+        }
     }
     pub(super) fn update_panel(&mut self, u: &AppWindow) {
         self.updater = Updater::default();

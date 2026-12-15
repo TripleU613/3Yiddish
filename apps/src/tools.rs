@@ -131,7 +131,7 @@ impl State {
             "Local tools" => panel(
                 u,
                 c,
-                "Manage this device with the bundled CLI.",
+                "",
                 "",
                 &[
                     "Local engine",
@@ -151,7 +151,7 @@ impl State {
             "Models" => panel(
                 u,
                 c,
-                "Manage local models. Hosted use does not require a download.",
+                "",
                 "",
                 &[
                     "Model status",
@@ -303,7 +303,7 @@ impl State {
             "Sharing" => panel(
                 u,
                 c,
-                "Choose which local recordings to share. Hosted jobs, live captions and voice chat are excluded.",
+                "Local recordings only.",
                 "",
                 &[
                     "Sharing status",

@@ -26,7 +26,7 @@ impl State {
             panel(
                 u,
                 "On-device AI",
-                "Running on this device. Closing the app stops speech recognition.",
+                "Running on this device.",
                 "",
                 &[
                     "Diagnostics",
@@ -39,11 +39,7 @@ impl State {
             panel(
                 u,
                 "On-device AI",
-                if cfg!(target_os = "android") {
-                    "Run speech recognition directly on this device."
-                } else {
-                    "Run speech recognition on this device or connect to a running local service."
-                },
+                "",
                 "",
                 &[
                     "Start engine",
@@ -56,7 +52,7 @@ impl State {
             panel(
                 u,
                 "On-device AI",
-                "Connect to a running local service. Hosted works without on-device AI.",
+                "Connect to a local service.",
                 "",
                 &[
                     "Use running service",

@@ -25,7 +25,7 @@ component SkeletonBar inherits Rectangle {
     in property <float> delay: 0;
     private property <float> wave: 0.5 + 0.5 * sin(animation-tick() / 6ms * 1deg - root.delay * 48deg);
     border-radius: 6px;
-    background: Theme.tile.mix(Theme.line, 0.35 + 0.55 * wave);
+    background: Theme.tile.mix(Theme.soft, 0.80 - 0.14 * wave);
 }
 
 component SkeletonLine inherits Rectangle {
@@ -90,21 +90,6 @@ component SkeletonDialog inherits VerticalLayout {
     if root.kind == "detail": SkeletonBar { height: 46px; border-radius: 14px; delay: 4; }
 }
 
-component ThinkingBubble inherits Rectangle {
-    width: 73px; height: 44px;
-    background: Theme.tile; border-radius: 18px; border-bottom-left-radius: 6px;
-    border-width: 1px; border-color: Theme.line.transparentize(0.45);
-    accessible-role: progress-indicator;
-    for dot in 3: Rectangle {
-        private property <float> hop: pow(max(0, sin(animation-tick() / 3ms * 1deg - dot * 65deg)), 2);
-        width: 7px; height: 7px; border-radius: 3.5px;
-        x: 20px + dot * 13px;
-        y: (parent.height - self.height) / 2 - 4px * self.hop;
-        background: Theme.accent;
-        opacity: 0.40 + 0.60 * self.hop;
-    }
-}
-
 component SheetHandle inherits Rectangle {
     height: 10px;
     Rectangle {
@@ -148,7 +133,7 @@ global DialogArt {
         if name == "Last reply JSON" || name == "Full report" || name == "Summary only" || name == "Benchmark results" || name == "Evaluation results" || name == "Character accuracy" || name == "Model status" || name == "Knowledge" || name == "Open a copy" || name == "Import" || name == "Open in new session" || name == "Offline benchmark" || name == "Score transcripts" || name == "Convert saved JSON" || name == "Open transcript or session · JSON" || name == "Batch transcription" || name == "Choose reference" || name == "Choose transcripts" || name == "Choose model file" || name == "Choose benchmark model" || name == "Choose a local model" || name == "Current JSON" || name == "Original JSON" || name == "Plain text" || name == "Markdown" || name == "SubRip subtitles" || name == "WebVTT subtitles" || name == "Include readings" || name == "Include local app" || name == "Display label" || name == "Version name" || name == "Jump to latest" || name == "No match" { return @image-url("icons/desktop/page.svg"); }
         if name == "Local tools" || name == "Chat settings" || name == "Quantize GGUF" || name == "Create WAV" { return @image-url("icons/dialog/tools.svg"); }
         if name == "Owner playground" || name == "Open Playground" || name == "Playground" || name == "Playground status" { return @image-url("icons/desktop/heart.svg"); }
-        if name == "Service" || name == "Switch model" || name == "Models" || name == "Local model" || name == "Installed models" || name.starts-with("Mode") { return @image-url("icons/desktop/layers.svg"); }
+        if name == "Service" || name == "Switch model" || name == "Models" || name == "Local model" || name == "Offline model" || name == "Installed models" || name.starts-with("Mode") { return @image-url("icons/desktop/layers.svg"); }
         if name == "Hosted" || name == "Use Hosted?" || name == "Switch to Hosted" || name == "Shared speech" || name == "Shared chat" || name.starts-with("Service") { return @image-url("icons/cloud.svg"); }
         if name == "Local" || name == "Compute settings" || name == "Compute · CPU / GPU" || name == "Switch CPU / GPU" || name == "Use CPU" || name == "Use GPU" || name == "Benchmark on CPU" || name == "Benchmark on GPU" || name == "Terminal only" { return @image-url("icons/dialog/local.svg"); }
         if name == "Local engine" || name == "On-device AI" || name == "Diagnostics" || name == "Hosted job" || name == "Check status" || name == "Playback speed" || name == "Speed" { return @image-url("icons/desktop/pulse.svg"); }
@@ -167,7 +152,7 @@ global DialogArt {
         if name == "Check for updates" || name == "Renew session" || name == "Refresh balance" || name == "Refresh" || name == "App updates" || name == "Update app" || name == "Update available" { return @image-url("icons/desktop/refresh.svg"); }
         if name == "Correct a clip" || name == "Review clip" || name == "Review closed" || name == "Correct transcript word" || name == "Correct word" || name == "Edit response" || name == "Rename session" || name == "Reading font" || name == "Cousine" || name == "System font" { return @image-url("icons/desktop/edit.svg"); }
         if name == "ZIP uploaded" || name == "Choose ZIP" || name == "Upload ZIP" || name == "Submit for review" || name == "Package saved" { return @image-url("icons/dialog/zip.svg"); }
-        if name == "Hosted privacy" || name == "Clear hosted data" || name == "Clear data?" || name == "Keep settings" || name == "Turn off and delete" || name == "Private Note" || name == "Enable Private Note" || name == "Delete saved history" || name == "Delete version" || name == "Disable and delete queue" { return @image-url("icons/desktop/locked.svg"); }
+        if name == "Privacy" || name == "Hosted privacy" || name == "Clear hosted data" || name == "Clear data?" || name == "Keep settings" || name == "Turn off and delete" || name == "Private Note" || name == "Enable Private Note" || name == "Delete saved history" || name == "Delete version" || name == "Disable and delete queue" { return @image-url("icons/desktop/locked.svg"); }
         if name == "Disable Private Note" { return @image-url("icons/desktop/unlocked.svg"); }
         if name == "Hosted diagnostics" || name == "Diagnostics · Off" || name == "Diagnostics · On" { return @image-url("icons/dialog/tools.svg"); }
         if name == "Model sharing" || name == "Model sharing · Off" || name == "Model sharing · On" || name == "Sharing" || name == "Sharing settings" || name == "Sharing status" || name == "Share local transcriptions" || name == "Terminal sharing" || name.starts-with("Sharing ") { return @image-url("icons/dialog/share.svg"); }
@@ -397,7 +382,7 @@ component Chip inherits Rectangle {
         pointer-event(e) => {
             if e.kind == PointerEventKind.down { root.held = false; }
             if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && !root.held
-                && self.mouse-y >= 0px && self.mouse-y < self.height
+                && self.mouse-y >= -36px && self.mouse-y < self.height + 36px
                 && (self.mouse-x < 0px || self.mouse-x >= self.width) {
                 root.held = true;
                 root.slide-release(self.mouse-x);
@@ -953,6 +938,7 @@ component ReviewMarks inherits Rectangle {
 
 export struct DeviceRow { label: string, last: string, current: bool, phone: bool }
 export struct CreditRow { label: string, date: string, change: string, balance: string }
+export struct NotificationRow { title: string, body: string, date: string, unread: bool }
 export struct Notice { preview: string, body: string, failed: bool }
 
 component NoticeCard inherits Rectangle {
@@ -1140,14 +1126,10 @@ export component AppWindow inherits Window {
         self.reply-animating = true;
     }
     changed session-index => { self.reply-animating = false; }
-    Timer { interval: 320ms; running: root.outgoing-animating; triggered => { root.outgoing-animating = false; } }
-    Timer { interval: 260ms; running: root.reply-animating; triggered => { root.reply-animating = false; } }
-    private property <float> out-t: root.outgoing-animating ? clamp((animation-tick() - root.outgoing-started) / 180ms, 0, 1) : 1;
-    private property <float> out-ease: 1 - (1 - self.out-t) * (1 - self.out-t) * (1 - self.out-t);
-    private property <float> think-t: root.outgoing-animating ? clamp((animation-tick() - root.outgoing-started - 90ms) / 180ms, 0, 1) : 1;
-    private property <float> think-ease: 1 - (1 - self.think-t) * (1 - self.think-t) * (1 - self.think-t);
-    private property <float> reply-t: root.reply-animating ? clamp((animation-tick() - root.reply-started) / 220ms, 0, 1) : 1;
-    private property <float> reply-ease: 1 - (1 - self.reply-t) * (1 - self.reply-t) * (1 - self.reply-t);
+    Timer { interval: 160ms; running: root.outgoing-animating; triggered => { root.outgoing-animating = false; } }
+    Timer { interval: 160ms; running: root.reply-animating; triggered => { root.reply-animating = false; } }
+    private property <float> out-t: root.outgoing-animating ? clamp((animation-tick() - root.outgoing-started) / 120ms, 0, 1) : 1;
+    private property <float> reply-t: root.reply-animating ? clamp((animation-tick() - root.reply-started) / 120ms, 0, 1) : 1;
     in property <bool> jump;
     private property <bool> live-home;
     private property <bool> jump-live;
@@ -1159,8 +1141,8 @@ export component AppWindow inherits Window {
     private property <int> touched: -1;
     in-out property <int> copied: -1;
     in property <int> playing-message: -1;
-    pure callback operation(string, bool) -> string;
-    private property <string> effective-mode: root.send ? root.operation(root.mode, root.file != "") : root.mode;
+    pure callback operation(string, bool, string) -> string;
+    private property <string> effective-mode: root.send ? root.operation(root.mode, root.file != "", root.draft + root.composing) : root.mode;
     private property <bool> inline-player: root.document && Transport.playing && root.playing-message >= 0
         && root.playing-message < root.messages.length && root.messages[root.playing-message].cached
         && root.messages[root.playing-message].note.duration != "";
@@ -1177,12 +1159,6 @@ export component AppWindow inherits Window {
     out property <color> ink-color: Theme.accent;
     out property <color> warm-color: Theme.red;
     pure callback ribbon(int,color,color,color) -> image;
-    private property <int> tick;
-    Timer {
-        interval: 50ms;
-        running: root.busy;
-        triggered => { root.tick += 1; }
-    }
 
     in-out property <string> draft;
     public function review-draft(end: int) {
@@ -1203,8 +1179,9 @@ export component AppWindow inherits Window {
     in property <string> username;
     pure callback initials(string) -> string;
     in-out property <string> flyout;
+    callback account-opened();
     in-out property <string> back-target;
-    out property <bool> can-return: !root.busy && root.back-target != "" && (root.panel == "Settings" || root.panel == "Contribute" || root.panel == "Service" || root.panel == "Mode" || root.panel == "Credit history" || root.panel == "Devices" || root.panel == "JTech Forums" || root.panel.starts-with("Notifications") || root.panel == "My submissions" || root.panel == "Local model" || root.panel == "Hosted job" || root.panel == "Hosted privacy" || root.panel == "Submit link" || root.panel == "Dispute submission" || root.panel == "Diagnostics" || root.panel == "Reading font" || root.panel == "Local history" || root.panel == "App updates" || root.panel == "About 3Yiddish" || root.panel == "On-device AI" || root.panel == "Models" || root.panel == "Sharing");
+    out property <bool> can-return: root.back-target != "";
     private property <bool> collapsed: true;
     private property <bool> hovering;
     private property <bool> dockable: keys.width >= 780px && keys.height >= 400px;
@@ -1213,7 +1190,10 @@ export component AppWindow inherits Window {
     private property <length> mark: clamp((keys.width - 160px) * 14 / 86, 10px, keys.width < 500px ? 17px : 22px);
     private property <bool> overlay: root.panel != "" || root.flyout != "";
     changed overlay => { root.modal-changed(root.overlay); Terminal.dialog = root.overlay; }
-    changed flyout => { if root.flyout == "" { root.hovering = false; } }
+    changed flyout => {
+        if root.flyout == "" { root.hovering = false; }
+        else if root.flyout == "Account" { root.account-opened(); }
+    }
     function choose(action: string) {
         root.back-target = root.flyout == "Account" && action != "Log out" ? "Account" : "";
         root.flyout = "";
@@ -1221,6 +1201,7 @@ export component AppWindow inherits Window {
     }
     in property <[CreditRow]> credit-rows;
     in property <[DeviceRow]> device-rows;
+    in property <[NotificationRow]> notification-rows;
     in property <string> panel;
     private property <bool> palette-open: root.panel == "Commands" || root.panel == "Sessions" || root.panel == "Settings";
     // Restore focus after Slint removes the modal's focused TextInput.
@@ -1358,7 +1339,7 @@ export component AppWindow inherits Window {
                 input.clear-selection(); return accept;
             }
             if e.text == Key.Escape {
-                if root.can-return { root.command("Menu back"); return accept; }
+                if root.can-return && !root.busy { root.command("Menu back"); return accept; }
                 if e.repeat && root.finishing-live { return accept; }
                 if root.panel == "" && root.ready && !Takes.active && !Transport.playing { root.command("Jump to latest"); }
                 else { root.command("Close"); }
@@ -1442,27 +1423,12 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                // Keep the header a single row regardless of the active operation.
+                // Keep the header a single row with only the wordmark and account control.
                 Rectangle { horizontal-stretch: 1; min-width: 0px; }
-                // Keep header status indicators compact (icon-only + dot), never wide text pills.
-                if root.model-sharing && !Takes.active: NavButton {
-                    width: 44px; border-radius: 22px; fill: transparent; icon-size: 19px; tint: Theme.soft;
-                    hint: "Model sharing on · Manage hosted privacy";
-                    art: @image-url("icons/dialog/share.svg");
-                    active: root.ready; tap => { root.command("Hosted privacy"); }
-                    Rectangle {
-                        x: 28px; y: 8px; width: 8px; height: 8px; border-radius: 4px;
-                        background: Theme.accent; border-width: 1.5px; border-color: Theme.page;
-                    }
-                }
                 if !Takes.active && root.phone-active && !root.narrow: NavButton {
-                    width: 44px; border-radius: 22px; fill: transparent; icon-size: 19px; tint: Theme.soft;
+                    width: 44px; border-radius: 22px; fill: transparent; icon-size: 19px; tint: Theme.accent;
                     art: @image-url("icons/desktop/phone.svg"); hint: "Phone linked · Pair phone";
                     active: root.ready; tap => { root.command("Pair phone"); }
-                    Rectangle {
-                        x: 28px; y: 8px; width: 8px; height: 8px; border-radius: 4px;
-                        background: Theme.accent; border-width: 1.5px; border-color: Theme.page;
-                    }
                 }
                 if Takes.active: NavButton {
                     width: 44px; border-radius: 22px; fill: transparent; icon-size: 20px; tint: Theme.soft;
@@ -1551,9 +1517,9 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 height: msg-row.preferred-height;
                                 msg-row := HorizontalLayout {
-                                    x: 0px; y: item.fresh-reply ? 12px * (1 - root.reply-ease) : 0px;
+                                    x: 0px; y: 0px;
                                     width: parent.width; height: parent.height;
-                                    opacity: item.fresh-reply ? root.reply-ease : 1;
+                                    opacity: item.fresh-reply ? root.reply-t : 1;
                                     if msg.mine: Rectangle { horizontal-stretch: 1; min-width: 24px; }
                                 message-box := Rectangle {
                                     private property <bool> active-note: self.audio-row && Transport.playing && root.playing-message == i;
@@ -1718,9 +1684,9 @@ export component AppWindow inherits Window {
                         if root.has-outgoing: Rectangle {
                             height: out-row.preferred-height;
                             out-row := HorizontalLayout {
-                                x: 0px; y: 12px * (1 - root.out-ease);
+                                x: 0px; y: 0px;
                                 width: parent.width; height: parent.height;
-                                opacity: root.out-ease;
+                                opacity: root.out-t;
                                 Rectangle { horizontal-stretch: 1; min-width: 24px; }
                                 outgoing-box := Rectangle {
                                     private property <bool> note: root.outgoing.cached && root.outgoing.note.duration != "";
@@ -1786,15 +1752,22 @@ export component AppWindow inherits Window {
                             }
                             Rectangle { horizontal-stretch: 1; min-width: 24px; }
                         }
-                        if root.processing && root.waiting-for-reply && root.preview == "": Rectangle {
-                            height: 44px;
-                            HorizontalLayout {
-                                x: 0px; y: 10px * (1 - root.think-ease);
-                                width: parent.width; height: parent.height;
-                                opacity: root.think-ease;
-                                ThinkingBubble { accessible-label: root.activity == "" ? "Working" : root.activity; }
-                                Rectangle { horizontal-stretch: 1; min-width: 24px; }
+                        if root.processing && root.waiting-for-reply && root.preview == "": HorizontalLayout {
+                            Rectangle {
+                                width: min(stage.width * (root.narrow ? 0.68 : 0.44), 280px);
+                                height: 76px;
+                                background: Theme.tile; border-radius: 18px; border-bottom-left-radius: 6px;
+                                border-width: 1px; border-color: Theme.line.transparentize(0.45);
+                                accessible-role: progress-indicator;
+                                accessible-label: root.activity == "" ? "Working" : root.activity;
+                                VerticalLayout {
+                                    padding: 14px; spacing: 10px; alignment: center;
+                                    SkeletonLine { ratio: 0.88; bar-height: 11px; }
+                                    SkeletonLine { ratio: 0.72; bar-height: 11px; delay: 0.8; }
+                                    SkeletonLine { ratio: 0.48; bar-height: 11px; delay: 1.6; }
+                                }
                             }
+                            Rectangle { horizontal-stretch: 1; min-width: 24px; }
                         }
                     }
                 }
@@ -1926,51 +1899,73 @@ export component AppWindow inherits Window {
             }
             composer := Rectangle {
                 visible: !Takes.active || Takes.page == "Record";
-                if root.processing: status := HorizontalLayout {
-                    y: 8px; height: 48px; alignment: center; spacing: 8px;
+                private property <bool> inline-progress: root.processing && (root.file != "" || root.finishing-live);
+                private property <bool> expanded: !self.inline-progress && !Takes.active && root.file == "" && !root.recording && !root.live;
+                private property <bool> compact: self.width < 540px;
+                private property <bool> show-mode: Terminal.chat-available || root.mode == "Speech to English" || root.mode == "Chat";
+                private property <length> mode-width: !self.show-mode ? 0px : !Terminal.chat-available ? 58px : self.compact ? 44px : 96px;
+                private property <length> trailing: 56px;
+                private property <length> editor-height: self.expanded ? clamp(input.preferred-height + 18px, 44px, max(46px,min(126px,keys.height * 0.25))) : 0px;
+                height: self.visible ? (self.expanded ? self.editor-height + 24px : root.narrow ? 68px : 72px) : 0px;
+                if self.inline-progress: status := HorizontalLayout {
+                    y: 8px; height: 48px; spacing: 8px;
                     private property <duration> started;
                     init => { self.started = animation-tick(); }
                     private property <int> elapsed: max(0, floor((animation-tick() - self.started) / 1s));
                     private property <int> seconds: mod(self.elapsed, 60);
-                    Image {
-                        width: self.source.width > 0 ? clamp(composer.width - (root.can-cancel-transcription || root.finishing-live ? 222px : 168px), 36px, 90px) : 0px; height: 48px;
-                        image-fit: contain;
-                        source: root.ribbon(mod(root.tick,60),Theme.page,Theme.accent,Theme.icon);
+                    Rectangle {
+                        horizontal-stretch: 1; height: 48px; border-radius: 16px; background: Theme.tile;
+                        VerticalLayout {
+                            padding-left: 14px; padding-right: 14px; spacing: 6px; alignment: center;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: root.finishing-live ? "Finishing captions" : root.activity == "" ? "Transcribing" : root.activity;
+                                    min-width: 0px; horizontal-stretch: 1;
+                                    color: Theme.text; font-size: 13px; font-weight: 500;
+                                    vertical-alignment: center; overflow: elide;
+                                }
+                                Text {
+                                    text: floor(status.elapsed / 60) + ":" + (status.seconds < 10 ? "0" : "") + status.seconds;
+                                    font-family: "Cousine"; font-size: 12px; color: Theme.soft;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                height: 4px; border-radius: 2px; background: Theme.line; clip: true;
+                                Rectangle {
+                                    width: parent.width * 0.36; height: parent.height; border-radius: 2px;
+                                    x: (parent.width - self.width) * (0.5 - 0.5 * cos(animation-tick() / 6ms * 1deg));
+                                    background: Theme.accent;
+                                }
+                            }
+                        }
                     }
-                    Text {
-                        text: root.finishing-live ? "Finishing captions" : root.activity == "" ? "Processing" : root.activity;
-                        min-width: 0px;
-                        color: Theme.text; font-size: 14px; font-weight: 500;
-                        vertical-alignment: center; overflow: elide;
-                    }
-                    Text {
-                        text: floor(status.elapsed / 60) + ":" + (status.seconds < 10 ? "0" : "") + status.seconds;
-                        font-family: "Cousine"; font-size: 13px; color: Theme.soft;
-                        vertical-alignment: center;
-                    }
-                    if root.finishing-live || root.can-cancel-transcription: Chip {
-                        width: 44px; icon-size: 17px; border-radius: 22px;
-                        art: @image-url("icons/desktop/stop.svg"); tint: Theme.red;
-                        hint: root.finishing-live ? "Stop waiting and keep available captions" : root.service == "Hosted" ? "Stop waiting · Esc" : "Cancel transcription · Esc";
-                        tap => { root.command(root.finishing-live ? "Stop waiting" : "Cancel transcription"); }
+                    if root.finishing-live || root.can-cancel-transcription: Rectangle {
+                        width: 44px; height: 48px;
+                        Rectangle {
+                            y: 2px; width: 44px; height: 44px; border-radius: 22px; background: Theme.red;
+                            Image { width: 17px; height: 17px; source: @image-url("icons/desktop/stop.svg"); colorize: Theme.page; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: root.finishing-live ? "Stop waiting" : "Stop transcription";
+                                accessible-action-default => { self.clicked(); }
+                                mouse-cursor: pointer;
+                                clicked => { root.command(root.finishing-live ? "Stop waiting" : "Cancel transcription"); }
+                            }
+                        }
                     }
                 }
-                private property <bool> expanded: !root.processing && !Takes.active && root.file == "" && !root.recording && !root.live;
-                private property <bool> compact: self.width < 540px;
-                private property <length> mode-width: compact ? 44px : 150px;
-                private property <length> voice-width: compact ? 88px : 148px;
-                private property <length> trailing: voice-width + (root.send ? 44px : 0px) + 6px;
-                private property <length> editor-height: self.expanded ? clamp(input.preferred-height + 18px, 44px, max(46px,min(126px,keys.height * 0.25))) : 0px;
-                height: self.visible ? (self.expanded ? self.editor-height + 24px : root.narrow ? 68px : 72px) : 0px;
                 if self.expanded: Rectangle {
                     x: 50px; width: parent.width - 50px; y: 2px; height: composer.editor-height + 10px;
                     border-color: input.has-focus ? Theme.accent.transparentize(0.42) : Theme.line; border-width: 1px; border-radius: 27px;
                     background: Theme.surface;
+                    opacity: root.processing ? 0.65 : 1;
                     animate border-color { duration: 140ms; }
-                    Rectangle { x: composer.mode-width + 5px; width: 1px; height: 26px; background: Theme.line; }
+                    if Terminal.chat-available && composer.show-mode: Rectangle { x: composer.mode-width + 5px; width: 1px; height: 26px; background: Theme.line; }
                 }
                 Rectangle {
-                    visible: !root.processing; x: composer.expanded ? 56px + composer.mode-width : 0px; y: composer.expanded ? 7px : 8px;
+                    visible: !composer.inline-progress; x: composer.expanded ? 58px + composer.mode-width : 0px; y: composer.expanded ? 7px : 8px;
                     width: composer.expanded ? max(1px, parent.width - self.x - composer.trailing) : parent.width - (root.own-take && root.ready && !Takes.active ? 96px : 48px);
                     height: composer.expanded ? composer.editor-height : 48px;
                     border-radius: 16px; background: composer.expanded ? transparent : Theme.tile;
@@ -1982,6 +1977,28 @@ export component AppWindow inherits Window {
                             seek(pos) => { if root.ready { root.seek-voice(-1, pos); } }
                         }
                         if !root.own-take || root.take-note.duration == "": Text { text: root.effective-mode + "  ·  " + root.file; color: Theme.text; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                        if root.mode != "Chat": Rectangle {
+                            width: 44px;
+                            Rectangle {
+                                width: 38px; height: 30px; border-radius: 10px;
+                                background: root.mode == "Speech to English" ? Theme.accent : Theme.surface;
+                                border-width: root.mode == "Speech to English" ? 0px : 1px;
+                                border-color: Theme.line;
+                                Text {
+                                    text: root.mode == "Speech to English" ? "EN" : "YI";
+                                    color: root.mode == "Speech to English" ? Theme.page : Theme.accent;
+                                    font-size: 12px; font-weight: 700;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    enabled: root.ready; mouse-cursor: pointer;
+                                    accessible-role: button;
+                                    accessible-label: root.mode == "Speech to English" ? "Speech to English, tap for Yiddish" : "Transcribe Yiddish, tap for English";
+                                    accessible-action-default => { if root.ready { self.clicked(); } }
+                                    clicked => { root.command(root.mode == "Speech to English" ? "Transcribe" : "Speech to English"); }
+                                }
+                            }
+                        }
                         if root.mode != "Chat": ReviewButton {
                             icon: root.private-note ? @image-url("icons/desktop/locked.svg") : @image-url("icons/desktop/unlocked.svg");
                             play: root.private-note;
@@ -2026,8 +2043,9 @@ export component AppWindow inherits Window {
                         }
                     }
                     if !Takes.active && !root.recording && root.file == "" && ((root.draft == "" && root.composing == "") || !root.ready): Text {
-                        x: 6px; width: max(1px,parent.width - 10px); color: Theme.soft; font-size: 14px; vertical-alignment: center; overflow: elide;
-                        text: root.mode == "Chat" ? "Message" : composer.compact ? root.effective-mode : "Type or paste text";
+                        x: 6px; width: max(1px,parent.width - 10px); color: Theme.soft; font-size: 15px; vertical-alignment: center; overflow: elide;
+                        opacity: root.processing ? 0.55 : 1;
+                        text: "Message";
                     }
                     draft-line := Text { visible: false; font-family: root.face(root.draft + root.composing); font-size: 16px; text: "א"; }
                     editor := Flickable {
@@ -2069,48 +2087,67 @@ export component AppWindow inherits Window {
                         art: @image-url("icons/desktop/plus.svg"); tint: Theme.icon; hint: "Attach";
                         active: root.ready; tap => { root.flyout = "Attach"; }
                     }
-                    Chip {
+                    if Terminal.chat-available && composer.show-mode: Chip {
                         x: 54px; width: composer.mode-width; border-radius: 22px;
                         tint: Theme.icon; relaxed: true; chevron: true; icon-size: 18px;
-                        label: composer.compact ? "" : root.effective-mode == "Speech to English" ? "Voice → EN" : root.effective-mode == "English to Yiddish" ? "EN → YI" : root.effective-mode == "Yiddish to English" ? "YI → EN" : root.effective-mode;
+                        label: composer.compact ? "" : root.mode == "Chat" ? "Chat" : root.mode == "Speech to English" ? "To EN" : "Auto";
                         art: @image-url("icons/desktop/layers.svg");
                         hint: root.effective-mode + " · Choose mode"; active: root.ready; tap => { root.command("Mode"); }
                     }
+                    if !Terminal.chat-available && root.mode == "Speech to English": Rectangle {
+                        x: 58px; y: 8px; width: 52px; height: 28px; border-radius: 14px;
+                        background: Theme.tile; border-width: 1px; border-color: Theme.line;
+                        opacity: root.ready ? 1 : 0.5;
+                        Text { text: "EN ×"; color: Theme.accent; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea {
+                            enabled: root.ready; mouse-cursor: pointer;
+                            accessible-role: button; accessible-label: "Speech to English, tap to switch back to Yiddish";
+                            accessible-action-default => { if root.ready { self.clicked(); } }
+                            clicked => { root.command("Transcribe"); }
+                        }
+                    }
+                    if mic.pressing && root.ready && !root.send: Rectangle {
+                        private property <bool> armed: mic.pointer-x <= -28px;
+                        width: live-hint.preferred-width + 20px; height: 30px; y: 7px;
+                        x: parent.width - 57px - self.width;
+                        border-radius: 15px;
+                        background: self.armed ? Theme.accent : Theme.tile;
+                        border-width: 1px; border-color: self.armed ? Theme.accent : Theme.line;
+                        live-hint := Text {
+                            text: "← Live"; font-size: 12px; font-weight: 600;
+                            color: parent.armed ? Theme.page : Theme.soft;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
                     if root.send: Chip {
-                        x: parent.width - composer.trailing; width: 44px; border-radius: 22px;
+                        x: parent.width - 49px; width: 44px; border-radius: 22px;
+                        fill: Theme.accent; tint: Theme.page;
                         hint: root.mode == "Chat" ? "Send" : root.effective-mode; active: root.ready;
                         art: @image-url("icons/desktop/send.svg"); tap => { root.command("Send"); }
                     }
-                    voice-switch := Rectangle {
-                        x: parent.width - self.width - 5px; width: composer.voice-width;
-                        height: 44px; border-radius: 22px; background: Theme.tile.mix(Theme.accent, 82%);
-                        private property <length> half: self.width / 2;
-                        private property <bool> to-live: mic.pressing ? mic.pointer-x >= half : captions.pressing ? captions.pointer-x >= 0px : captions.hot || captions.focused;
-                        Rectangle {
-                            x: voice-switch.to-live ? voice-switch.half : 0px; width: voice-switch.half;
-                            border-radius: 22px; background: Theme.accent;
-                            animate x { duration: 130ms; easing: ease-out; }
-                        }
-                        mic := Chip {
-                            x: 0px; width: parent.half; border-radius: 22px; active: root.ready;
-                            tint: voice-switch.to-live ? Theme.text : Theme.page;
-                            hint: "Record"; art: @image-url("icons/desktop/mic.svg");
-                            tap => { root.command("Record"); }
-                            slide-release(pos) => { if pos < voice-switch.width && pos >= voice-switch.half { root.command("Live"); } }
-                        }
-                        captions := Chip {
-                            x: parent.half; width: parent.half; border-radius: 22px; active: root.ready;
-                            tint: voice-switch.to-live ? Theme.page : Theme.text;
-                            label: composer.compact ? "" : "Live"; relaxed: true;
-                            art: @image-url("icons/desktop/live.svg"); hint: root.service == "Hosted" ? "Hosted Live · uses credits · hold for Live Reader" : "On-device captions · hold for Live Reader";
-                            can-hold: true; hold => { root.command("Live Reader"); }
-                            tap => { root.command("Live"); }
-                            slide-release(pos) => { if pos >= -voice-switch.half && pos < 0px { root.command("Record"); } }
-                        }
+                    if !root.send && root.processing && (root.can-cancel-transcription || root.finishing-live): Chip {
+                        x: parent.width - 49px; width: 44px; border-radius: 22px;
+                        fill: Theme.red; tint: Theme.page; icon-size: 17px;
+                        hint: root.finishing-live ? "Stop waiting" : "Stop transcription";
+                        art: @image-url("icons/desktop/stop.svg");
+                        tap => { root.command(root.finishing-live ? "Stop waiting" : "Cancel transcription"); }
+                    }
+                    mic := Chip {
+                        private property <bool> shown: !root.send && !(root.processing && (root.can-cancel-transcription || root.finishing-live));
+                        visible: self.shown;
+                        x: parent.width - 49px; width: 44px; border-radius: 22px;
+                        fill: Theme.accent; tint: Theme.page;
+                        active: root.ready && self.shown;
+                        hint: "Record · hold or slide left for Live";
+                        art: @image-url("icons/desktop/mic.svg");
+                        can-hold: true;
+                        hold => { root.command("Live"); }
+                        tap => { root.command("Record"); }
+                        slide-release(pos) => { if pos <= -28px { root.command("Live"); } }
                     }
                 }
                 HorizontalLayout {
-                    visible: !root.processing && !composer.expanded; y: 8px; height: 48px; spacing: 4px;
+                    visible: !composer.inline-progress && !composer.expanded; y: 8px; height: 48px; spacing: 4px;
                     Rectangle { horizontal-stretch: 1; }
                     if root.live: Tool { hint: root.reader ? "Stop · hold for captions" : "Stop · hold for reader"; can-hold: true; hold => { root.command("Live Reader"); } icon: "stop"; ink: Theme.red; tap => { root.command("Live"); } }
                 if root.own-take && root.ready && !Takes.active: Tool { icon: "mic"; hint: "Record again"; tap => { root.command("Record"); } }
@@ -2165,13 +2202,10 @@ export component AppWindow inherits Window {
                             }
                             if root.flyout == "Attach": MenuRow { dialog: true; title: "Attach audio"; glyph: @image-url("icons/desktop/mic.svg"); tap => { root.choose("Open audio"); } }
                             if root.flyout == "Attach": MenuRow { dialog: true; title: "Open a saved session"; description: "Import a 3Yiddish JSON file"; glyph: @image-url("icons/desktop/page.svg"); tap => { root.choose("Convert saved JSON"); } }
-                            if root.flyout == "Account": MenuRow { dialog: true; title: root.balance == "" ? "Sign in with JTech Forums" : root.balance + " credits left"; description: root.balance == "" ? "Check account status" : "View credit history"; fill: Theme.tile; glyph: root.balance == "" ? @image-url("icons/dialog/login.svg") : @image-url("icons/dialog/credits.svg"); tap => { root.choose(root.balance == "" ? "Account" : "Credit history"); } }
-                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Refresh balance"; glyph: @image-url("icons/desktop/refresh.svg"); tap => { root.choose("Refresh balance"); } }
-                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Earn credits"; description: "Correct clips, upload a ZIP, or submit a link"; glyph: @image-url("icons/dialog/share.svg"); tap => { root.choose("Contribute"); } }
-                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Notifications"; description: "Review updates and replies"; glyph: @image-url("icons/dialog/bell.svg"); tap => { root.choose("Notifications"); } }
-                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Local model"; glyph: @image-url("icons/desktop/layers.svg"); tap => { root.choose("Local model"); } }
-                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Hosted privacy"; description: root.model-sharing ? "Model sharing is on" : ""; glyph: @image-url("icons/desktop/locked.svg"); tap => { root.choose("Hosted privacy"); } }
-                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Signed-in devices"; glyph: @image-url("icons/dialog/devices.svg"); tap => { root.choose("Devices"); } }
+                            if root.flyout == "Account": MenuRow { dialog: true; title: root.credit-status == "Sign in" ? "Sign in with JTech Forums" : root.balance == "" ? "Account & balance" : root.balance + " credits"; description: root.balance == "" ? "" : "View history"; fill: Theme.tile; glyph: root.credit-status == "Sign in" ? @image-url("icons/dialog/login.svg") : @image-url("icons/dialog/credits.svg"); tap => { root.choose(root.balance == "" ? "Account" : "Credit history"); } }
+                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Earn credits"; glyph: @image-url("icons/dialog/share.svg"); tap => { root.choose("Contribute"); } }
+                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Notifications"; glyph: @image-url("icons/dialog/bell.svg"); tap => { root.choose("Notifications"); } }
+                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Devices"; glyph: @image-url("icons/dialog/devices.svg"); tap => { root.choose("Devices"); } }
                             if root.flyout == "Account": MenuRow { dialog: true; title: "Settings"; glyph: @image-url("icons/desktop/settings.svg"); tap => { root.choose("Settings"); } }
                             if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Sign out"; tint: Theme.red; glyph: @image-url("icons/dialog/logout.svg"); tap => { root.choose("Log out"); } }
                         }
@@ -2188,7 +2222,7 @@ export component AppWindow inherits Window {
                 private property <bool> split: parent.height < 180px && self.width >= 460px;
                 private property <length> chrome-height: self.split ? 8px : 108px + rule.height;
                 private property <length> full-height: self.split ? parent.height : min(parent.height - 20px, self.chrome-height + 10 * 44px);
-                y: (parent.height - (Terminal.desktop || search.has-focus ? self.full-height : self.height)) / 2;
+                y: root.narrow ? 12px : (parent.height - (Terminal.desktop || search.has-focus ? self.full-height : self.height)) / 2;
                 height: self.split ? self.full-height : min(self.full-height, self.chrome-height + max(1,root.actions.length) * 44px);
                 background: Theme.surface; border-radius: 18px; border-width: 1px; border-color: Theme.line;
                 private property <int> selected;
@@ -2219,7 +2253,7 @@ export component AppWindow inherits Window {
                 }
                 changed query => { self.apply-query(); }
                 function focus-palette() {
-                    if Terminal.desktop { search.focus(); } else { keys.focus(); }
+                    if Terminal.desktop || root.panel == "Sessions" { search.focus(); } else { keys.focus(); }
                 }
                 changed page => { self.reset-selection(); self.focus-palette(); }
                 init => { self.focus-palette(); }
@@ -2229,9 +2263,9 @@ export component AppWindow inherits Window {
                     private property <length> column: box.split ? 224px : self.width;
                     HorizontalLayout {
                         x: 0; y: 0; width: parent.column; height: 44px; padding-left: 8px; spacing: 6px;
-                        if root.can-return && !box.split: Chip { width: 44px; hint: "Back"; dialog: true; art: @image-url("icons/dialog/back.svg"); tap => { root.command("Menu back"); } }
+                        if root.can-return && !box.split: Chip { width: 44px; hint: "Back"; dialog: true; active: !root.busy; art: @image-url("icons/dialog/back.svg"); tap => { root.command("Menu back"); } }
                         Text { text: root.panel; color: Theme.text; font-weight: 700; font-size: 18px; vertical-alignment: center; }
-                        Text { text: box.count == 0 || root.panel == "Settings" ? "" : (box.selected < 9 ? "0" : "") + (box.selected + 1) + " / " + (box.count < 10 ? "0" : "") + box.count; font-family: "Cousine"; font-size: 14px; color: Theme.soft; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { text: box.count == 0 || root.panel != "Commands" ? "" : (box.selected < 9 ? "0" : "") + (box.selected + 1) + " / " + (box.count < 10 ? "0" : "") + box.count; font-family: "Cousine"; font-size: 14px; color: Theme.soft; horizontal-alignment: right; vertical-alignment: center; }
                         Chip { width: 44px; hint: "Close"; dialog: true; art: @image-url("icons/desktop/close.svg"); tint: Theme.soft; tap => { root.command("Close"); } }
                     }
                     Rectangle {
@@ -2264,7 +2298,7 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    rule := Divider { y: 88px; visible: !box.split && root.panel != "Settings"; }
+                    rule := Divider { y: 88px; visible: !box.split && root.panel == "Commands"; height: self.visible ? 7px : 4px; }
                     list := ScrollView {
                         x: box.split ? parent.column + 10px : 0px;
                         y: box.split ? 0px : rule.y + rule.height;
@@ -2284,9 +2318,10 @@ export component AppWindow inherits Window {
                         if root.actions.length == 0: Text { text: "No matches"; color: Theme.soft; x: 10px; y: 0px; height: 44px; vertical-alignment: center; }
                         for item[i] in root.actions: entry := Rectangle {
                             y: i * 44px; height: 44px; width: list.visible-width;
+                            private property <bool> active-row: Terminal.desktop || box.query != "" || root.panel == "Commands" ? i == box.selected : root.panel == "Sessions" && item.starts-with("✓  ");
                             Rectangle {
                                 height: 40px; width: parent.width - 4px; border-radius: 9px;
-                                background: i == box.selected ? Theme.selected : transparent;
+                                background: entry.active-row ? Theme.selected : transparent;
                             }
                             private property <bool> dimmed: !Terminal.chat-available && (item == "Local chat" || item == "New chat" || item == "Switch chat / transcription");
                             opacity: self.dimmed ? 0.48 : 1;
@@ -2299,7 +2334,7 @@ export component AppWindow inherits Window {
                                         source: DialogArt.icon(item).width > 0 ? DialogArt.icon(item) : (root.panel == "Settings" ? @image-url("icons/desktop/settings.svg") : @image-url("icons/commands.svg"));
                                     }
                                 }
-                                Text { text: item; font-family: root.face(item); color: i == box.selected ? Theme.icon : Theme.text; font-size: 14px; font-weight: 400; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { text: item; font-family: root.face(item); color: entry.active-row ? Theme.icon : Theme.text; font-size: 14px; font-weight: 400; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
                                 if (!root.narrow || root.panel == "Sessions") && root.shortcuts[i] != "": Rectangle {
                                     width: shortcut.preferred-width + 14px;
                                     Rectangle {
@@ -2371,7 +2406,7 @@ export component AppWindow inherits Window {
                 private property <bool> compact-review: self.review && keys.height < 330px;
                 private property <bool> playback-tools: self.review && Transport.playing && keys.height >= 420px;
                 private property <bool> sign-in: root.panel == "JTech Forums" && root.actions.length == 1;
-                private property <bool> skeleton-loading: root.busy && !self.sign-in && root.actions.length == 0 && root.upload-status == "" && root.transfer-percent < 0 && root.prompt == "" && root.results == "" && root.device-rows.length == 0 && root.credit-rows.length == 0 && (root.panel == "JTech Forums" || root.panel == "Credits" || root.panel == "Credit history" || root.panel == "Devices" || root.panel.starts-with("Notifications") || root.panel == "My submissions" || root.panel == "Local model" || root.panel == "Hosted privacy" || root.panel == "Diagnostics" || root.panel == "Review clip");
+                private property <bool> skeleton-loading: root.busy && !self.sign-in && root.actions.length == 0 && root.upload-status == "" && root.transfer-percent < 0 && root.prompt == "" && root.results == "" && root.device-rows.length == 0 && root.credit-rows.length == 0 && root.notification-rows.length == 0 && (root.panel == "JTech Forums" || root.panel == "Credits" || root.panel == "Credit history" || root.panel == "Devices" || root.panel.starts-with("Notifications") || root.panel == "My submissions" || root.panel == "Local model" || root.panel == "Hosted privacy" || root.panel == "Diagnostics" || root.panel == "Review clip");
                 private property <bool> menu-dialog: root.panel == "JTech Forums" || root.panel == "Hosted privacy" || root.panel == "Local tools" || root.panel == "Models" || root.panel == "Reading font" || root.panel == "Diagnostics" || root.panel == "Dictation" || root.panel == "Owner playground" || root.panel == "App updates" || root.panel == "Export" || root.panel == "Sharing" || root.panel == "On-device AI" || root.panel == "Local history" || root.panel == "Contribute" || root.panel == "Mode" || root.panel == "Service" || root.panel == "Chat settings";
                 private property <image> emblem: DialogArt.icon(root.panel == "JTech Forums" ? "Account" : root.panel);
                 modal := VerticalLayout {
@@ -2382,7 +2417,7 @@ export component AppWindow inherits Window {
                     if dialog-box.sheet && !dialog-box.compact-review: SheetHandle { }
                     if !dialog-box.compact-review: HorizontalLayout {
                         height: 44px; spacing: 10px;
-                        if root.can-return: Chip { width: 44px; hint: "Back"; dialog: true; art: @image-url("icons/dialog/back.svg"); tap => { root.command("Menu back"); } }
+                        if root.can-return: Chip { width: 44px; hint: "Back"; dialog: true; active: !root.busy; art: @image-url("icons/dialog/back.svg"); tap => { root.command("Menu back"); } }
                         if !root.can-return && root.panel != "Mode" && !dialog-box.sign-in && dialog-box.emblem.width > 0: Rectangle {
                             width: 38px;
                             Rectangle {
@@ -2493,6 +2528,48 @@ export component AppWindow inherits Window {
                                     spacing: 6px;
                                     Text { text: row.date; color: Theme.soft; font-size: 12px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                                     Text { text: row.balance; color: Theme.soft; font-size: 12px; vertical-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                    if root.panel.starts-with("Notifications") && !root.busy && root.detail == "" && root.notification-rows.length == 0: Text {
+                        text: "No notifications yet."; color: Theme.soft; height: 54px;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    if root.panel.starts-with("Notifications") && root.notification-rows.length > 0: inbox := ScrollView {
+                        preferred-height: min(keys.height * 0.52, 360px, inbox-list.preferred-height);
+                        content-width: self.visible-width; content-height: inbox-list.preferred-height;
+                        inbox-list := VerticalLayout {
+                            x: 0px; y: 0px; width: inbox.visible-width; height: self.preferred-height;
+                            spacing: 8px;
+                            for row in root.notification-rows: Rectangle {
+                                background: row.unread ? Theme.selected.transparentize(0.35) : Theme.tile;
+                                border-radius: 14px;
+                                border-width: 1px;
+                                border-color: row.unread ? Theme.accent.transparentize(0.55) : Theme.line.transparentize(0.5);
+                                VerticalLayout {
+                                    padding: 12px; spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        if row.unread: Rectangle {
+                                            width: 8px;
+                                            Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent; }
+                                        }
+                                        Text {
+                                            text: row.title; color: Theme.text; font-size: 14px; font-weight: 600;
+                                            font-family: root.face(row.title);
+                                            horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center;
+                                        }
+                                        if row.date != "": Text {
+                                            text: row.date; color: Theme.soft; font-size: 11px; vertical-alignment: center;
+                                        }
+                                    }
+                                    if row.body != "": Text {
+                                        text: row.body; color: Theme.soft; font-size: 13px;
+                                        font-family: root.face(row.body);
+                                        horizontal-alignment: root.rtl(row.body) ? right : left;
+                                        wrap: word-wrap;
+                                    }
                                 }
                             }
                         }
@@ -2633,14 +2710,14 @@ export component AppWindow inherits Window {
                                     item == "Diagnostics" && root.panel == "Chat settings" ? "Check the local AI service" :
                                     item == "Clear chat context" ? "Keep messages but start fresh for the next reply" :
                                     item == "Last reply JSON" ? "Inspect the local model response" :
-                                    item == "Local engine" ? "Start, stop or configure speech recognition" :
-                                    root.panel == "Contribute" ? (item == "Correct a clip" ? "Listen to 30 seconds and fix the text" : item == "Choose ZIP" ? "Upload recordings for review" : item == "Submit link" ? "Share a public https:// media URL" : item == "My submissions" ? "Check status, rewards, or dispute" : "Manage local recording preferences") :
-                                    root.panel == "Service" ? (item == "Hosted" ? "Live streams audio. Dictation uploads on stop. Both use credits." : item == "Local" ? "Use a model on this device" : "") :
+                                    item == "Local engine" ? "Start or stop local AI" :
+                                    root.panel == "Contribute" ? (item == "Correct a clip" ? "Fix a 30s transcript" : item == "Choose ZIP" ? "Upload recordings" : item == "Submit link" ? "Public https:// media URL" : item == "My submissions" ? "Status, rewards, disputes" : "Local recording sharing") :
+                                    root.panel == "Service" ? (item == "Hosted" ? "Cloud · uses credits" : item == "Local" ? "On this device" : "") :
                                     root.panel != "Mode" ? "" :
-                                    item == "Transcribe" ? "Speech to text in the same language" :
-                                    item == "Speech to English" ? "Translate spoken Yiddish" :
-                                    item == "Local chat" ? (Terminal.chat-available ? "Chat with a model on this device" : "Not available on this device yet") :
-                                    item == "Yiddish to English" ? "Translate written Yiddish" : "Translate written English";
+                                    item == "Transcribe" ? "Yiddish" :
+                                    item == "Speech to English" ? "English" :
+                                    item == "Local chat" ? (Terminal.chat-available ? "On this device" : "Requires desktop app") :
+                                    item == "Yiddish to English" ? "Written Yiddish to English" : "Written English to Yiddish";
                                 min-height: self.caption == "" ? 46px : 60px;
                                 border-radius: 14px;
                                 row-layout: dialog-box.menu-dialog && (!self.primary || self.current);
@@ -2667,7 +2744,7 @@ export component AppWindow inherits Window {
                                 }
                                 private property <bool> cancel-update: root.busy && item == "Close" && (root.panel == "App updates" || root.panel == "Update available");
                                 private property <bool> current: (root.panel == "Service" && item == root.service)
-                                    || (root.panel == "Mode" && item == (root.mode == "Chat" ? "Local chat" : root.effective-mode))
+                                    || (root.panel == "Mode" && item == (root.mode == "Chat" ? "Local chat" : root.mode))
                                     || (root.panel == "Reading font" && item == (root.cousine ? "Cousine" : "System font"));
                                 private property <bool> primary: item == "Install update" || item == "Review update" || item == "Download update" || item == "Download and activate" || item == "Save session" || item == "Save correction" || item == "Save name" || item == "Save folder" || item == "Save version" || item == "Save label" || item == "Open a copy" || item == "Open in new session" || item == "Switch to Hosted" || item == "Copy submission ID" || item == "Copy result" || item == "Submit correction" || item == "Send link" || item == "Send dispute" || item == "Mark all read" || item == "Check status" || item == "Search" || item == "Create WAV" || item == "Choose ZIP" || item == "Upload ZIP" || item == "Choose reference" || item == "Activate version" || item == "Apply model" || item == "Enable owner mode" || (root.panel == "Contribution" && item == "My submissions") || self.current || (dialog-box.sign-in && item == "Log in with JTech Forums");
                                 checked-option: self.current;

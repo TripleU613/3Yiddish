@@ -304,6 +304,8 @@ struct State {
     history: Option<history::Store>,
     palette_actions: Vec<String>,
     palette_formats: exports::SessionFormats,
+    back_stack: Vec<String>,
+    navigating_back: bool,
     session_query: String,
     sessions: Vec<Session>,
     index: usize,
@@ -335,6 +337,7 @@ struct State {
 fn panel(u: &AppWindow, title: &str, detail: &str, prompt: &str, actions: &[&str]) {
     u.set_credit_rows(ModelRc::default());
     u.set_device_rows(ModelRc::default());
+    u.set_notification_rows(ModelRc::default());
     if title != "Phone link" {
         u.set_phone_code(slint::Image::default());
         u.set_phone_link("".into());
@@ -668,7 +671,15 @@ impl State {
             Ok(Update::Account(user, balance, prefs))
         });
     }
+    fn sync_back(&self, u: &AppWindow) {
+        u.set_back_target(self.back_stack.last().cloned().unwrap_or_default().into());
+    }
+    fn clear_back(&mut self, u: &AppWindow) {
+        self.back_stack.clear();
+        u.set_back_target("".into());
+    }
     fn show_side(&mut self, u: &AppWindow) {
+        self.clear_back(u);
         self.session_list(u);
         // Cancel a pending IME-delayed search jump before swapping message models.
         u.set_match_message(-1);
@@ -961,6 +972,7 @@ impl State {
                 && u.get_prompt().is_empty()
                 && slint::Model::row_count(&u.get_device_rows()) == 0
                 && slint::Model::row_count(&u.get_credit_rows()) == 0
+                && slint::Model::row_count(&u.get_notification_rows()) == 0
             {
                 let current_panel = u.get_panel().to_string();
                 let fallback: Option<&[&str]> = match current_panel.as_str() {
@@ -1258,7 +1270,7 @@ impl State {
                 panel(
                     u,
                     "Hosted privacy",
-                    "Applies across devices. Local sharing is separate.",
+                    "",
                     "",
                     &[
                         if p.consent_diagnostics {
@@ -1281,6 +1293,7 @@ impl State {
                     u.set_model_sharing(p.consent_model_sharing);
                 }
                 self.balance.show(u, Some(n));
+                self.clear_back(u);
                 close(u);
                 u.set_flyout("Account".into());
             }
@@ -1290,14 +1303,23 @@ impl State {
                 } else {
                     "Notifications".into()
                 };
-                let body = client::format_notifications(&inbox);
+                let rows: Vec<NotificationRow> = inbox
+                    .notifications
+                    .iter()
+                    .map(|n| NotificationRow {
+                        title: n.title.trim().into(),
+                        body: n.body.trim().into(),
+                        date: n.date_label().into(),
+                        unread: n.read_at.is_none(),
+                    })
+                    .collect();
                 let actions: &[&str] = if inbox.unread_count > 0 {
                     &["Mark all read"]
                 } else {
                     &[]
                 };
                 panel(u, &title, "", "", actions);
-                u.set_results(body.into());
+                u.set_notification_rows(ModelRc::new(VecModel::from(rows)));
             }
             Update::NotificationsCleared => {
                 u.info("All notifications marked read".into());
@@ -1318,10 +1340,7 @@ impl State {
             }
             Update::GatedModel(m) => {
                 let gib = m.bytes as f64 / 1_073_741_824.0;
-                let detail = format!(
-                    "{} ({})\nFile: {}\nSize: {:.2} GiB\nVerified SHA-256 download via your signed-in account.",
-                    m.version, m.model_id, m.filename, gib
-                );
+                let detail = format!("{} · {:.2} GiB", m.version, gib);
                 panel(
                     u,
                     "Local model",
@@ -1853,6 +1872,64 @@ impl State {
         Ok(())
     }
     fn command(&mut self, u: &AppWindow, c: &str) -> Result<()> {
+        if self.back_stack.is_empty() && u.get_back_target() == "Account" {
+            self.back_stack.push("Account".into());
+        }
+        let prev = u.get_panel().to_string();
+        let result = self.dispatch_command(u, c);
+        if result.is_ok() {
+            let next = u.get_panel().to_string();
+            if next.is_empty() {
+                self.back_stack.clear();
+            } else if !self.navigating_back
+                && !prev.is_empty()
+                && next != prev
+                && !matches!(
+                    c,
+                    "Close"
+                        | "Cancel login"
+                        | "Menu back"
+                        | "Account"
+                        | "Refresh balance"
+                        | "Commands"
+                        | "Sessions"
+                        | "Settings"
+                        | "System font"
+                        | "Cousine"
+                        | "Keep off"
+                        | "Keep settings"
+                        | "Keep current mode"
+                        | "Cancel"
+                        | "Back to devices"
+                        | "Back to import"
+                        | "Never mind"
+                        | "I accept"
+                        | "Send"
+                        | "Mark all read"
+                        | "Save on this device"
+                        | "Delete saved history"
+                        | "Switch to Hosted"
+                        | "Apply model"
+                        | "Clear chat context"
+                        | "Use CPU"
+                        | "Use GPU"
+                        | "Refresh"
+                        | "Start engine"
+                        | "Stop engine"
+                        | "Log out"
+                        | "Confirm logout"
+                )
+                && self.back_stack.last().map(String::as_str) != Some(prev.as_str())
+            {
+                self.back_stack.push(prev);
+            }
+            if !next.is_empty() {
+                self.sync_back(u);
+            }
+        }
+        result
+    }
+    fn dispatch_command(&mut self, u: &AppWindow, c: &str) -> Result<()> {
         let picking = u.get_correcting();
         if picking {
             u.set_correcting(false);
@@ -1989,13 +2066,34 @@ impl State {
                 self.clip = None;
             }
             "Menu back" if u.get_can_return() => {
-                let target = u.get_back_target();
-                u.set_back_target("".into());
+                let target = self
+                    .back_stack
+                    .pop()
+                    .unwrap_or_else(|| u.get_back_target().to_string());
+                self.sync_back(u);
                 close(u);
-                if target == "Settings" {
-                    self.open_palette(u, "Settings");
-                } else {
-                    u.set_flyout("Account".into());
+                match target.as_str() {
+                    "" => {}
+                    "Account" => u.set_flyout("Account".into()),
+                    "Settings" | "Commands" | "Sessions" => self.open_palette(u, &target),
+                    "Devices" if !self.devices.is_empty() => {
+                        self.navigating_back = true;
+                        let res = self.dispatch_command(u, "Back to devices");
+                        self.navigating_back = false;
+                        res?;
+                    }
+                    other => {
+                        let cmd = match other {
+                            "On-device AI" => "Local engine",
+                            "JTech Forums" => "Account",
+                            n if n.starts_with("Notifications") => "Notifications",
+                            _ => other,
+                        };
+                        self.navigating_back = true;
+                        let res = self.dispatch_command(u, cmd);
+                        self.navigating_back = false;
+                        res?;
+                    }
                 }
             }
             "Commands" | "Sessions" | "Settings" => self.open_palette(u, c),
@@ -2185,7 +2283,14 @@ impl State {
                 self.changed();
                 close(u)
             }
-            "Mode" => panel(u, c, "", "", palette::MODES),
+            "Mode" => {
+                let modes: &[&str] = if cfg!(target_os = "android") {
+                    &["Transcribe", "Speech to English"]
+                } else {
+                    palette::MODES
+                };
+                panel(u, c, "", "", modes);
+            }
             "Full report" => {
                 panel(u, "Full report", "", "", &["Diagnostics"]);
                 u.set_results(self.diagnostics.as_str().into());
@@ -2214,7 +2319,7 @@ impl State {
                 panel(
                     u,
                     "Chat settings",
-                    "Enter a local model name or leave blank for the service default.",
+                    "Optional local model name.",
                     "Model name",
                     &actions,
                 );
@@ -2275,9 +2380,17 @@ impl State {
             "Service" => panel(
                 u,
                 c,
-                client::MODEL,
                 "",
-                &["Hosted", "Local", "Local engine", "Local tools"],
+                "",
+                &[
+                    "Hosted",
+                    "Local",
+                    "Local engine",
+                    #[cfg(not(target_os = "android"))]
+                    "Local tools",
+                    #[cfg(target_os = "android")]
+                    "Models",
+                ],
             ),
             "Local" => {
                 use_local_service(u);
@@ -2484,7 +2597,7 @@ impl State {
             "Contribute" => panel(
                 u,
                 c,
-                "Earn credits by correcting a transcript, uploading a ZIP, or sharing a public media link.",
+                "",
                 "",
                 &[
                     "Correct a clip",
@@ -2622,17 +2735,17 @@ impl State {
                     panel(
                         u,
                         c,
-                        "Turn off saving and delete the saved text on this device? Open sessions stay in memory until you quit.",
+                        "Delete saved text from this device?",
                         "",
-                        &["Delete saved history", "Sessions"],
+                        &["Delete saved history"],
                     );
                 } else {
                     panel(
                         u,
                         c,
-                        "Save messages, subtitle timings, drafts, folders and preferences here. Anyone using your device account can read this plain text. Audio and attachments stay out of history.",
+                        "Save text locally (no audio).",
                         "",
-                        &["Save on this device", "Sessions"],
+                        &["Save on this device"],
                     );
                 }
             }
@@ -2973,7 +3086,8 @@ impl State {
                     });
                     return Ok(());
                 }
-                let operation = Operation::resolve(u.get_mode().as_str(), audio.is_some());
+                let operation =
+                    Operation::resolve_for(u.get_mode().as_str(), audio.is_some(), &text);
                 let dir = if operation == Operation::TextYiddish {
                     "en-yi"
                 } else {
@@ -3194,7 +3308,7 @@ impl State {
             }
             22 => u.set_keyboard_bottom(value.parse()?),
             40 if !u.get_flyout().is_empty() => u.set_flyout("".into()),
-            40 if u.get_can_return() => self.command(u, "Menu back")?,
+            40 if u.get_can_return() && !u.get_busy() => self.command(u, "Menu back")?,
             40 if !u.get_panel().is_empty() => self.command(u, "Close")?,
             40 => (),
             20 => self.install_android(u, &value)?,
@@ -3256,6 +3370,8 @@ fn initial_state(tx: mpsc::Sender<Result<Update>>) -> Result<State> {
         history: None,
         palette_actions: Vec::new(),
         palette_formats: Default::default(),
+        back_stack: Vec::new(),
+        navigating_back: false,
         session_query: String::new(),
         sessions: vec![Session::default()],
         index: 0,
@@ -3294,7 +3410,11 @@ fn initial_state(tx: mpsc::Sender<Result<Update>>) -> Result<State> {
 
 pub fn run() -> Result<()> {
     let ui = AppWindow::new()?;
-    ui.on_operation(|mode, audio| Operation::resolve(mode.as_str(), audio).label().into());
+    ui.on_operation(|mode, audio, text| {
+        Operation::resolve_for(mode.as_str(), audio, text.as_str())
+            .label()
+            .into()
+    });
     ui.on_initials(|username| {
         let mut letters = username.chars().filter(|c| c.is_alphanumeric());
         let first = letters.next().unwrap_or('?');
@@ -3380,6 +3500,15 @@ pub fn run() -> Result<()> {
     ui.on_command(move |c| {
         if let Some(u) = w.upgrade() {
             report(&u, s.borrow_mut().command(&u, &c))
+        }
+    });
+    let s = state.clone();
+    let w = ui.as_weak();
+    ui.on_account_opened(move || {
+        if let Some(u) = w.upgrade()
+            && u.get_service() == "Hosted"
+        {
+            s.borrow_mut().balance.invalidate();
         }
     });
     let s = state.clone();
@@ -3753,6 +3882,10 @@ fn draft_operation_matches_the_payload() {
     assert_eq!(Operation::resolve("English to Yiddish", true), Transcribe);
     assert_eq!(Operation::resolve("Speech to English", true), SpeechEnglish);
     assert_eq!(Operation::resolve("Chat", true), Chat);
+    assert_eq!(Operation::resolve_for("Transcribe", false, "hello"), TextYiddish);
+    assert_eq!(Operation::resolve_for("Transcribe", false, "שלום"), TextEnglish);
+    assert_eq!(Operation::resolve_for("Transcribe", false, ""), TextEnglish);
+    assert_eq!(Operation::resolve_for("Transcribe", true, "hello"), Transcribe);
 }
 
 #[test]
@@ -3787,6 +3920,19 @@ fn hosted_dialogs_preserve_unsent_input() -> Result<()> {
     assert_eq!(u.get_panel(), "Mode");
     state.command(&u, "Menu back")?;
     assert_eq!(u.get_panel(), "Settings");
+    state.command(&u, "Close")?;
+    state.command(&u, "Settings")?;
+    state.choose_entry(&u, 1)?;
+    assert_eq!(u.get_panel(), "Service");
+    state.command(&u, "Local engine")?;
+    assert_eq!(u.get_panel(), "On-device AI");
+    assert_eq!(u.get_back_target(), "Service");
+    state.command(&u, "Menu back")?;
+    assert_eq!(u.get_panel(), "Service");
+    assert_eq!(u.get_back_target(), "Settings");
+    state.command(&u, "Menu back")?;
+    assert_eq!(u.get_panel(), "Settings");
+    assert_eq!(u.get_back_target(), "");
     state.command(&u, "Close")?;
     state.command(&u, "Local chat")?;
     u.set_draft("chat draft".into());
