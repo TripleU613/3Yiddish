@@ -1420,10 +1420,10 @@ export component AppWindow inherits Window {
         VerticalLayout {
             x: 0; y: 0; width: parent.width; height: parent.height;
             HorizontalLayout {
-                padding-left: root.narrow ? 10px : 18px; padding-right: root.narrow ? 10px : 18px;
+                padding-left: root.narrow ? 14px : 18px; padding-right: root.narrow ? 12px : 18px;
                 z: 1; height: root.header-height;
                 padding-top: (root.header-height - 44px) / 2; padding-bottom: self.padding-top;
-                spacing: root.narrow ? 2px : 8px;
+                spacing: root.narrow ? 4px : 8px;
                 Rectangle {
                     width: root.mark * 86 / 14;
                     Image {
@@ -1444,21 +1444,41 @@ export component AppWindow inherits Window {
                 }
                 // Keep the header a single row regardless of the active operation.
                 Rectangle { horizontal-stretch: 1; min-width: 0px; }
-                if root.model-sharing && !Takes.active: Chip {
-                    label: keys.width >= (root.credit-status == "Sign in" ? 400px : 320px) ? "Sharing on" : "";
-                    hint: "Sharing on · Manage hosted model sharing";
-                    art: @image-url("icons/dialog/share.svg"); fill: Theme.tile;
+                // Keep header status indicators compact (icon-only + dot), never wide text pills.
+                if root.model-sharing && !Takes.active: NavButton {
+                    width: 44px; border-radius: 22px; fill: transparent; icon-size: 19px; tint: Theme.soft;
+                    hint: "Model sharing on · Manage hosted privacy";
+                    art: @image-url("icons/dialog/share.svg");
                     active: root.ready; tap => { root.command("Hosted privacy"); }
+                    Rectangle {
+                        x: 28px; y: 8px; width: 8px; height: 8px; border-radius: 4px;
+                        background: Theme.accent; border-width: 1.5px; border-color: Theme.page;
+                    }
                 }
-                if !Takes.active && root.phone-active && !root.narrow: NavButton { art: @image-url("icons/desktop/phone.svg"); hint: "Pair phone"; active: root.ready; tap => { root.command("Pair phone"); } }
-                if Takes.active: NavButton { art: @image-url("icons/desktop/close.svg"); hint: "Back"; tap => { root.command("Close"); } }
-                if !Takes.active && root.credit-status == "Sign in": Chip {
-                    label: keys.width < 310px ? "" : "Sign in"; hint: "Sign in with JTech Forums";
-                    art: @image-url("icons/dialog/jtech-mark.svg"); fill: Theme.accent; tint: Theme.page;
-                    active: root.ready; tap => { root.command("Account"); }
+                if !Takes.active && root.phone-active && !root.narrow: NavButton {
+                    width: 44px; border-radius: 22px; fill: transparent; icon-size: 19px; tint: Theme.soft;
+                    art: @image-url("icons/desktop/phone.svg"); hint: "Phone linked · Pair phone";
+                    active: root.ready; tap => { root.command("Pair phone"); }
+                    Rectangle {
+                        x: 28px; y: 8px; width: 8px; height: 8px; border-radius: 4px;
+                        background: Theme.accent; border-width: 1.5px; border-color: Theme.page;
+                    }
+                }
+                if Takes.active: NavButton {
+                    width: 44px; border-radius: 22px; fill: transparent; icon-size: 20px; tint: Theme.soft;
+                    art: @image-url("icons/desktop/close.svg"); hint: "Back"; tap => { root.command("Close"); }
+                }
+                if !Takes.active && root.credit-status == "Sign in": Rectangle {
+                    width: sign-in-btn.preferred-width;
+                    sign-in-btn := Chip {
+                        y: 2px; height: 40px; border-radius: 20px; icon-size: 18px;
+                        label: keys.width < 310px ? "" : "Sign in"; hint: "Sign in with JTech Forums";
+                        art: @image-url("icons/dialog/jtech-mark.svg"); fill: Theme.accent; tint: Theme.page;
+                        active: root.ready; tap => { root.command("Account"); }
+                    }
                 }
                 if !Takes.active && root.credit-status != "Sign in": NavButton {
-                    width: 48px; hint: "Account"; active: root.ready;
+                    width: 44px; border-radius: 22px; fill: transparent; hint: "Account"; active: root.ready;
                     Rectangle {
                         width: 43px; height: 43px; border-radius: 22px; border-width: 2px;
                         border-color: root.credit-status == "…" ? Theme.line.mix(Theme.accent, 0.5 + 0.5 * sin(animation-tick() / 6ms * 1deg)) : root.balance == "" ? Theme.line : Theme.accent;
@@ -1478,10 +1498,22 @@ export component AppWindow inherits Window {
                 }
             }
             Rectangle { height: 1px; background: Theme.line; }
-            if root.dictation != "": HorizontalLayout {
-                height: 48px; spacing: 6px;
-                Text { text: "Dictation · " + root.dictation; color: Theme.accent; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                Chip { label: "Stop"; hint: "Stop desktop dictation"; art: Terminal.stop-icon; fill: Theme.tile; tap => { root.command("Stop dictation"); } }
+            if root.dictation != "": Rectangle {
+                height: 44px; background: Theme.surface;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    padding-left: root.narrow ? 14px : 18px; padding-right: root.narrow ? 12px : 18px; spacing: 8px;
+                    Rectangle { width: 8px; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent; } }
+                    Text { text: "Dictation · " + root.dictation; color: Theme.text; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    Rectangle {
+                        width: stop-dict.preferred-width;
+                        stop-dict := Chip {
+                            y: 5px; height: 34px; border-radius: 17px; icon-size: 15px;
+                            label: "Stop"; hint: "Stop desktop dictation"; art: Terminal.stop-icon; fill: Theme.tile; border: true;
+                            tap => { root.command("Stop dictation"); }
+                        }
+                    }
+                }
             }
             HorizontalLayout {
                 if root.docked: SessionList {
@@ -2138,7 +2170,7 @@ export component AppWindow inherits Window {
                             if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Earn credits"; description: "Correct clips, upload a ZIP, or submit a link"; glyph: @image-url("icons/dialog/share.svg"); tap => { root.choose("Contribute"); } }
                             if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Notifications"; description: "Review updates and replies"; glyph: @image-url("icons/dialog/bell.svg"); tap => { root.choose("Notifications"); } }
                             if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Local model"; glyph: @image-url("icons/desktop/layers.svg"); tap => { root.choose("Local model"); } }
-                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Hosted privacy"; glyph: @image-url("icons/desktop/locked.svg"); tap => { root.choose("Hosted privacy"); } }
+                            if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Hosted privacy"; description: root.model-sharing ? "Model sharing is on" : ""; glyph: @image-url("icons/desktop/locked.svg"); tap => { root.choose("Hosted privacy"); } }
                             if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Signed-in devices"; glyph: @image-url("icons/dialog/devices.svg"); tap => { root.choose("Devices"); } }
                             if root.flyout == "Account": MenuRow { dialog: true; title: "Settings"; glyph: @image-url("icons/desktop/settings.svg"); tap => { root.choose("Settings"); } }
                             if root.flyout == "Account" && root.balance != "": MenuRow { dialog: true; title: "Sign out"; tint: Theme.red; glyph: @image-url("icons/dialog/logout.svg"); tap => { root.choose("Log out"); } }
