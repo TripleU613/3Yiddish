@@ -32,6 +32,15 @@ INFER_TIMEOUT_SEC = float(os.environ.get("INFER_TIMEOUT_SEC", "300"))
 MAX_R2_KEY_LEN = 512
 VALID_EXTS = {".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".mp4", ".webm", ".aac"}
 SAFE_R2_KEY_RE = re.compile(r"^ephemeral/[A-Za-z0-9._/-]{1,500}$")
+SPECIAL_TOKEN_RE = re.compile(r"<\|[^|<>]{0,64}\|>")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def sanitize_translate_text(text: str) -> str:
+    """Strip Llama-3 special tokens and ASCII control chars (except \\n and \\t)."""
+    cleaned = SPECIAL_TOKEN_RE.sub(" ", text)
+    cleaned = CONTROL_CHAR_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
 class ValidationError(ValueError):
@@ -388,7 +397,7 @@ def handle_job(
         text = job_input.get("text")
         if not isinstance(text, str):
             raise ValidationError("text must be a string")
-        trimmed = text.strip()
+        trimmed = sanitize_translate_text(text)
         if not trimmed or len(trimmed) > MAX_TRANSLATE_CHARS:
             raise ValidationError(
                 f"text length must be between 1 and {MAX_TRANSLATE_CHARS} characters"

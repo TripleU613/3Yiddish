@@ -13,8 +13,10 @@ Inspects an untrusted ZIP archive (<= 250 MiB) safely before Usher reviews it:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -31,6 +33,8 @@ MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1.0 GiB
 MAX_ENTRIES = 5000
 MAX_RATIO = 50.0
 CHUNK_SIZE = 65536
+MAX_FILE_HASHES = 500
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class _ZipRejectedError(Exception):
@@ -43,25 +47,50 @@ class _ZipRejectedError(Exception):
 def _safe_extract(
     zf: zipfile.ZipFile,
     info: zipfile.ZipInfo,
-    out_file: Path,
+    out_file: Path | None,
     remaining_budget: int,
-) -> int:
-    """Stream-extract a ZIP member in 64 KiB chunks while enforcing uncompressed byte and ratio caps."""
+) -> tuple[int, str]:
+    """Stream-extract (or stream-hash when out_file is None) a ZIP member in 64 KiB chunks.
+
+    Enforces uncompressed byte and ratio caps while computing the SHA-256 hex digest in one pass.
+    """
     written = 0
     cap = min(MAX_UNCOMPRESSED_BYTES, max(0, remaining_budget))
     comp = max(1, info.compress_size)
-    with zf.open(info, "r") as src, open(out_file, "wb") as dst:
-        while True:
-            chunk = src.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            written += len(chunk)
-            if written > cap:
-                raise _ZipRejectedError("zip_bomb_size", {"uncompressed_bytes": written})
-            if written > 1024 * 1024 and (written / comp) > MAX_RATIO:
-                raise _ZipRejectedError("zip_bomb_ratio", {"entry": info.filename[:120]})
-            dst.write(chunk)
-    return written
+    hasher = hashlib.sha256()
+    with zf.open(info, "r") as src:
+        dst = open(out_file, "wb") if out_file is not None else None
+        try:
+            while True:
+                chunk = src.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > cap:
+                    raise _ZipRejectedError("zip_bomb_size", {"uncompressed_bytes": written})
+                if written > 1024 * 1024 and (written / comp) > MAX_RATIO:
+                    raise _ZipRejectedError("zip_bomb_ratio", {"entry": info.filename[:120]})
+                hasher.update(chunk)
+                if dst is not None:
+                    dst.write(chunk)
+        finally:
+            if dst is not None:
+                dst.close()
+    return written, hasher.hexdigest()
+
+
+def load_known_hashes(path: Path) -> set[str]:
+    """Load newline-delimited 64-hex SHA-256 digests from disk."""
+    hashes: set[str] = set()
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            token = line.split()[0]
+            if SHA256_HEX_RE.fullmatch(token):
+                hashes.add(token.lower())
+    return hashes
 
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".mp4", ".webm"}
 TEXT_EXTS = {".txt", ".json", ".jsonl", ".srt", ".vtt", ".csv", ".tsv", ".md"}
@@ -121,9 +150,20 @@ def _run_clamav(target: Path) -> str:
     return f"error_rc_{proc.returncode}"
 
 
-def scan_zip(zip_path: Path) -> dict[str, Any]:
+def scan_zip(zip_path: Path, known_hashes: set[str] | Path | None = None) -> dict[str, Any]:
     if not zip_path.is_file():
         return {"scan_status": "error", "summary": {"reason": "file_not_found"}}
+
+    if known_hashes is None:
+        known_set: set[str] = set()
+    elif isinstance(known_hashes, (Path, str)):
+        known_set = load_known_hashes(Path(known_hashes))
+    else:
+        known_set = {
+            h.strip().lower()
+            for h in known_hashes
+            if isinstance(h, str) and SHA256_HEX_RE.fullmatch(h.strip())
+        }
 
     raw_size = zip_path.stat().st_size
     if raw_size < 4 or raw_size > MAX_ZIP_BYTES:
@@ -145,7 +185,7 @@ def scan_zip(zip_path: Path) -> dict[str, Any]:
             return {"scan_status": "rejected", "summary": {"reason": "too_many_entries", "entries": len(infos)}}
 
         total_uncompressed = 0
-        audio_entries: list[zipfile.ZipInfo] = []
+        file_entries: list[zipfile.ZipInfo] = []
         text_count = 0
         other_count = 0
 
@@ -169,8 +209,9 @@ def scan_zip(zip_path: Path) -> dict[str, Any]:
             ext = Path(name).suffix.lower()
             if ext in BLOCKED_EXTS:
                 return {"scan_status": "rejected", "summary": {"reason": "executable_blocked", "ext": ext}}
+            file_entries.append(info)
             if ext in AUDIO_EXTS:
-                audio_entries.append(info)
+                pass
             elif ext in TEXT_EXTS:
                 text_count += 1
             else:
@@ -186,32 +227,63 @@ def scan_zip(zip_path: Path) -> dict[str, Any]:
             if clam_zip == "infected":
                 return {"scan_status": "infected", "summary": {"reason": "clamav_infected_archive"}}
 
+            audio_idx = 0
             audio_ok = 0
             audio_broken = 0
             total_duration_s = 0.0
             sample_rates: set[int] = set()
             remaining_budget = MAX_UNCOMPRESSED_BYTES
+            file_hashes: list[dict[str, Any]] = []
+            internal_duplicates: list[dict[str, str]] = []
+            known_duplicates: list[dict[str, str]] = []
+            seen_hashes: dict[str, str] = {}
 
             try:
-                for idx, info in enumerate(audio_entries):
+                for info in file_entries:
                     ext = Path(info.filename).suffix.lower()
-                    out_file = td_path / f"clip_{idx:05d}{ext}"
-                    extracted = _safe_extract(zf, info, out_file, remaining_budget)
-                    remaining_budget -= extracted
-                    ok, dur, sr = _probe_audio(out_file)
-                    if ok:
-                        audio_ok += 1
-                        total_duration_s += dur
-                        if sr:
-                            sample_rates.add(sr)
+                    if ext in AUDIO_EXTS:
+                        out_file: Path | None = td_path / f"clip_{audio_idx:05d}{ext}"
+                        audio_idx += 1
                     else:
-                        audio_broken += 1
+                        out_file = None
+                    extracted, digest = _safe_extract(zf, info, out_file, remaining_budget)
+                    remaining_budget -= extracted
+
+                    if len(file_hashes) < MAX_FILE_HASHES:
+                        file_hashes.append(
+                            {"name": info.filename, "sha256": digest, "bytes": extracted}
+                        )
+                    first_name = seen_hashes.get(digest)
+                    if first_name is not None:
+                        if len(internal_duplicates) < MAX_FILE_HASHES:
+                            internal_duplicates.append(
+                                {
+                                    "name": info.filename,
+                                    "duplicate_of": first_name,
+                                    "sha256": digest,
+                                }
+                            )
+                    else:
+                        seen_hashes[digest] = info.filename
+
+                    if digest in known_set and len(known_duplicates) < MAX_FILE_HASHES:
+                        known_duplicates.append({"name": info.filename, "sha256": digest})
+
+                    if out_file is not None:
+                        ok, dur, sr = _probe_audio(out_file)
+                        if ok:
+                            audio_ok += 1
+                            total_duration_s += dur
+                            if sr:
+                                sample_rates.add(sr)
+                        else:
+                            audio_broken += 1
             except _ZipRejectedError as exc:
                 return {"scan_status": "rejected", "summary": {"reason": exc.reason, **exc.detail}}
             except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error):
                 return {"scan_status": "rejected", "summary": {"reason": "corrupt_zip"}}
 
-            clam_extracted = _run_clamav(td_path) if audio_entries else clam_zip
+            clam_extracted = _run_clamav(td_path) if audio_idx > 0 else clam_zip
             if clam_extracted == "infected":
                 return {"scan_status": "infected", "summary": {"reason": "clamav_infected_payload"}}
 
@@ -229,6 +301,9 @@ def scan_zip(zip_path: Path) -> dict[str, Any]:
             "text_files": text_count,
             "other_files": other_count,
             "clamav": clam_extracted,
+            "file_hashes": file_hashes,
+            "internal_duplicates": internal_duplicates,
+            "known_duplicates": known_duplicates,
         },
     }
 
@@ -253,9 +328,22 @@ def main() -> int:
     ap.add_argument("zip_path", type=Path)
     ap.add_argument("--post-url", default="", help="Optional https://yiddish.tripleu.org/api/v1/internal/uploads/<id>/scan")
     ap.add_argument("--scanner-secret-env", default="SCANNER_SECRET")
+    ap.add_argument(
+        "--known-hashes",
+        type=Path,
+        default=None,
+        help="Optional path to a file containing one 64-hex SHA-256 digest per line",
+    )
     args = ap.parse_args()
 
-    res = scan_zip(args.zip_path)
+    known: set[str] | None = None
+    if args.known_hashes is not None:
+        if not args.known_hashes.is_file():
+            print(f"Known hashes file not found: {args.known_hashes}", file=sys.stderr)
+            return 2
+        known = load_known_hashes(args.known_hashes)
+
+    res = scan_zip(args.zip_path, known_hashes=known)
     print(json.dumps(res, indent=2))
     if args.post_url:
         sec = os.environ.get(args.scanner_secret_env, "")

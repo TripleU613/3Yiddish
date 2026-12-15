@@ -11,6 +11,17 @@ import {
   utcDayKey,
 } from "./src/credits.mjs";
 import { createPresignedR2GetUrl, createPresignedR2PutUrl } from "./src/r2_sign.mjs";
+import {
+  SECURITY_LIMITS,
+  checkRateLimit,
+  findDuplicateHash,
+  getClientIpHash,
+  normalizeMediaUrl,
+  registerMediaHash,
+  sanitizePromptText,
+  sanitizeUserNote,
+  sha256Hex,
+} from "./src/security.mjs";
 import { applyZeroHarmWatermark, deriveWatermarkBits } from "./src/watermark.mjs";
 import { enqueueAdminWebhook } from "./src/webhooks.mjs";
 
@@ -309,16 +320,8 @@ async function finalizeCompletedJob(env, sql, job, user, output, now, { rawAudio
   }
 
   // Opt-in sharing cashback (+2 cr/min) strictly blocked on Private Note!
+  // Paid only when R2_CONTRIBUTE stores a unique (non-duplicate) clip.
   const cashback = estimateSharingCashback(job.mode, actualMs, user.consent_model_sharing === 1, job.private_note === 1);
-  if (cashback > 0) {
-    await recordLedgerMutation(env, sql, makeId, {
-      userId: job.user_id,
-      delta: cashback,
-      reason: "sharing_cashback",
-      refId: job.job_id,
-      nowSec: now,
-    });
-  }
 
   // Record estimated daily Runpod burn (cents) for $5/day global circuit breaker
   if (job.mode !== "translate") {
@@ -347,7 +350,7 @@ async function finalizeCompletedJob(env, sql, job, user, output, now, { rawAudio
   }
 
   // If user explicitly opted into Model Improvement Sharing AND this is NOT a Private Note,
-  // copy audio to anonymized contribute queue BEFORE deleting ephemeral R2 object.
+  // copy unique audio to anonymized contribute queue BEFORE deleting ephemeral R2 object.
   if (
     cashback > 0 &&
     job.private_note === 0 &&
@@ -362,26 +365,47 @@ async function finalizeCompletedJob(env, sql, job, user, output, now, { rawAudio
       const obj = await env.R2_EPHEMERAL.get(job.r2_audio_key).catch(() => null);
       if (obj && obj.body) audioPayload = obj.body;
     }
-    if (audioPayload) {
-      const clipId = makeId("clp");
-      const conKey = `shared/${clipId}.wav`;
-      await env.R2_CONTRIBUTE.put(conKey, audioPayload, { httpMetadata: { contentType: "audio/wav" } });
-      await sql(
-        "INSERT INTO contribute_clips(clip_id, source_user_id, source_job_id, r2_audio_key, draft_text, duration_ms, pool, status, created_at) VALUES(?,?,?,?,?,?, 'train_pool', 'open', ?)",
-        clipId,
-        job.user_id,
-        job.job_id,
-        conKey,
-        output.text.trim(),
-        actualMs,
-        now
-      ).run();
-      enqueueAdminWebhook(ctx, env, sql, "clip.shared", {
-        clip_id: clipId,
-        duration_ms: actualMs,
-        pool: "train_pool",
-        audio_path: `/api/v1/admin/clips/${clipId}/audio`,
-      }, now);
+    let audioBuf = null;
+    if (audioPayload instanceof Uint8Array) {
+      audioBuf = audioPayload;
+    } else if (audioPayload instanceof ArrayBuffer) {
+      audioBuf = new Uint8Array(audioPayload);
+    } else if (audioPayload) {
+      audioBuf = new Uint8Array(await new Response(audioPayload).arrayBuffer());
+    }
+    if (audioBuf && audioBuf.byteLength > 0) {
+      const audioSha = await sha256Hex(audioBuf);
+      const dup = await findDuplicateHash(sql, audioSha);
+      if (!dup) {
+        await recordLedgerMutation(env, sql, makeId, {
+          userId: job.user_id,
+          delta: cashback,
+          reason: "sharing_cashback",
+          refId: job.job_id,
+          nowSec: now,
+        });
+        const clipId = makeId("clp");
+        const conKey = `shared/${clipId}.wav`;
+        await env.R2_CONTRIBUTE.put(conKey, audioBuf, { httpMetadata: { contentType: "audio/wav" } });
+        await sql(
+          "INSERT INTO contribute_clips(clip_id, source_user_id, source_job_id, r2_audio_key, draft_text, duration_ms, audio_sha256, pool, status, created_at) VALUES(?,?,?,?,?,?,?, 'train_pool', 'open', ?)",
+          clipId,
+          job.user_id,
+          job.job_id,
+          conKey,
+          output.text.trim(),
+          actualMs,
+          audioSha,
+          now
+        ).run();
+        await registerMediaHash(sql, audioSha, "clip", clipId, now);
+        enqueueAdminWebhook(ctx, env, sql, "clip.shared", {
+          clip_id: clipId,
+          duration_ms: actualMs,
+          pool: "train_pool",
+          audio_path: `/api/v1/admin/clips/${clipId}/audio`,
+        }, now);
+      }
     }
   }
 
@@ -458,10 +482,15 @@ async function broker(request, env, ctx) {
   const sql = (query, ...args) => env.DB.prepare(query).bind(...args);
   const param = key => single(url.searchParams, key);
   const allowedOwners = parseAllowedOwnerIds(env);
+  const ipHash = await getClientIpHash(request, env);
 
   // 1. Public Vue 3 Rankings (strictly disabled / 404 while private preview gate is active)
   if (route.startsWith("GET rankings/")) {
     if (allowedOwners) return error(404, "Not found");
+    if (ipHash !== null) {
+      const rl = await checkRateLimit(sql, "rl:rank:" + ipHash, SECURITY_LIMITS.RANKINGS_PER_IP_MIN, 60, now);
+      if (!rl.ok) return error(429, "Too many requests. Please try again shortly.");
+    }
     const res = await handlePublicRankings(route, url, sql, headers);
     if (res) return res;
   }
@@ -504,12 +533,27 @@ async function broker(request, env, ctx) {
     const uid = param("uid");
     const expStr = param("exp");
     const sig = param("sig");
+    const rawIpParam = param("ip");
+    const ipTag = rawIpParam || "any";
     const exp = Number(expStr);
-    if (!/^[1-9]\d{0,12}$/.test(uid) || !/^\d{10,12}$/.test(expStr) || !Number.isFinite(exp) || exp < now || exp > now + MODEL_DOWNLOAD_TTL_SEC + 60) {
+    if (
+      !/^[1-9]\d{0,12}$/.test(uid) ||
+      !/^\d{10,12}$/.test(expStr) ||
+      !Number.isFinite(exp) ||
+      exp < now ||
+      exp > now + MODEL_DOWNLOAD_TTL_SEC + 60 ||
+      (ipTag !== "any" && !/^[a-f0-9]{12}$/.test(ipTag))
+    ) {
       return error(403, "Expired or invalid model download link.");
     }
-    if (!(await verifyHmacHex(signSecret, `model:v4:${uid}:${expStr}`, sig))) {
+    const sigValid =
+      (await verifyHmacHex(signSecret, `model:v4:${uid}:${expStr}:${ipTag}`, sig)) ||
+      (ipTag === "any" && rawIpParam === "" && (await verifyHmacHex(signSecret, `model:v4:${uid}:${expStr}`, sig)));
+    if (!sigValid) {
       return error(403, "Invalid model download signature.");
+    }
+    if (ipTag !== "any" && (!ipHash || ipHash.slice(0, 12) !== ipTag)) {
+      return error(403, "Download link is bound to the requesting IP. Refresh in 3Yiddish.");
     }
     const head = await env.R2_MODELS.head(FRONTIER_V4_MODEL.r2_key);
     if (!head) return error(404, "Model file not available yet.");
@@ -592,17 +636,25 @@ async function broker(request, env, ctx) {
     if (clHeader !== null && (!/^\d+$/.test(clHeader.trim()) || Number(clHeader) !== expectedLen)) {
       return error(400, "Content-Length mismatch.");
     }
+    let contentSha = null;
     if (expectedLen > 10 * 1024 * 1024 && request.body) {
       if (clHeader === null) {
         return error(400, "Content-Length header required.");
       }
-      await env.R2_QUARANTINE.put(sub.r2_key, request.body, { httpMetadata: { contentType: "application/zip" } });
+      const putRes = await env.R2_QUARANTINE.put(sub.r2_key, request.body, { httpMetadata: { contentType: "application/zip" } });
+      if (putRes?.checksums?.sha256) {
+        contentSha = hex(putRes.checksums.sha256);
+      }
     } else {
       const bodyBuf = await request.arrayBuffer();
       if (bodyBuf.byteLength !== expectedLen) {
         return error(400, "Uploaded byte length mismatch.");
       }
+      contentSha = await sha256Hex(bodyBuf);
       await env.R2_QUARANTINE.put(sub.r2_key, bodyBuf, { httpMetadata: { contentType: "application/zip" } });
+    }
+    if (contentSha) {
+      await sql("UPDATE zip_submissions SET content_sha256=? WHERE submission_id=?", contentSha, subId).run();
     }
     return new Response(null, { status: 200, headers });
   }
@@ -620,9 +672,31 @@ async function broker(request, env, ctx) {
     if (!["clean", "infected", "rejected", "error"].includes(scanStatus)) {
       return error(400, "Invalid scan_status.");
     }
-    const summary = JSON.stringify(body.summary || {}).slice(0, 8192);
     const sub = await sql("SELECT submission_id, r2_key FROM zip_submissions WHERE submission_id = ?", subId).first();
     if (!sub) return error(404, "Submission not found.");
+    const summaryObj =
+      body.summary && typeof body.summary === "object" && !Array.isArray(body.summary)
+        ? { ...body.summary }
+        : {};
+    if (Array.isArray(body.summary?.file_hashes)) {
+      const duplicateFiles = [];
+      for (const entry of body.summary.file_hashes.slice(0, 500)) {
+        const sha = typeof entry?.sha256 === "string" ? entry.sha256.trim().toLowerCase() : "";
+        if (!/^[a-f0-9]{64}$/.test(sha)) continue;
+        const dup = await findDuplicateHash(sql, sha);
+        if (dup) {
+          duplicateFiles.push({
+            name: String(entry?.name || "").slice(0, 200),
+            sha256: sha,
+            source_type: dup.source_type,
+            source_ref: dup.source_ref,
+          });
+        }
+      }
+      summaryObj.duplicate_files = duplicateFiles;
+      summaryObj.duplicate_count = duplicateFiles.length;
+    }
+    const summary = JSON.stringify(summaryObj).slice(0, 8192);
     const nextStatus = scanStatus === "infected" || scanStatus === "rejected" ? "rejected" : undefined;
     if (nextStatus) {
       await sql(
@@ -647,7 +721,7 @@ async function broker(request, env, ctx) {
     enqueueAdminWebhook(ctx, env, sql, "upload.scanned", {
       submission_id: subId,
       scan_status: scanStatus,
-      summary: body.summary || {},
+      summary: summaryObj,
       review_path: `/api/v1/admin/uploads/${subId}`,
     }, now);
     return Response.json({ status: "ok", submission_id: subId, scan_status: scanStatus }, { headers });
@@ -664,6 +738,10 @@ async function broker(request, env, ctx) {
       ["sign", "verify"]
     );
     if (route === "GET auth/jtech/start") {
+      if (ipHash !== null) {
+        const rl = await checkRateLimit(sql, "rl:astart:" + ipHash, SECURITY_LIMITS.AUTH_START_PER_IP_MIN, 60, now);
+        if (!rl.ok) return error(429, "Too many sign-in attempts. Wait a minute and try again.");
+      }
       const platform = param("platform"), target = param("return_to");
       const state = param("state"), challenge = param("challenge");
       if (!allowed(platform, target) || !isHex(state, 32) || !isHex(challenge)) return invalid();
@@ -719,8 +797,8 @@ async function broker(request, env, ctx) {
       return error(403, "Private preview only.");
     }
     const account = await sql(
-      `INSERT INTO users(jtech_user_id, jtech_username, trust_level, created_at, last_login_at)
-       VALUES(?,?,?,?,?)
+      `INSERT INTO users(jtech_user_id, jtech_username, trust_level, signup_ip_hash, created_at, last_login_at)
+       VALUES(?,?,?,?,?,?)
        ON CONFLICT(jtech_user_id) DO UPDATE SET
          jtech_username = excluded.jtech_username,
          trust_level = CASE WHEN excluded.trust_level > users.trust_level THEN excluded.trust_level ELSE users.trust_level END,
@@ -730,6 +808,7 @@ async function broker(request, env, ctx) {
       +id,
       user,
       trustLevel,
+      ipHash,
       now,
       now
     ).first();
@@ -738,14 +817,25 @@ async function broker(request, env, ctx) {
     // Launch Starter Credits: When STARTER_CREDITS="1", TL0=30, TL1=150, TL>=2=300 (idempotent one-time grant).
     // Default ("0"/unset) keeps 0 balance for strict backward compatibility with login-only tests!
     if (env.STARTER_CREDITS === "1" && !account.starter_granted) {
-      const grant =
-        account.trust_level >= 2
-          ? CREDIT_RATES.STARTER_TL2
-          : account.trust_level >= 1
-            ? CREDIT_RATES.STARTER_TL1
-            : CREDIT_RATES.STARTER_TL0;
+      let ipCapped = false;
+      if (ipHash !== null) {
+        const ipRow = await sql(
+          "SELECT COUNT(*) AS n FROM users WHERE signup_ip_hash = ? AND starter_granted = 1 AND created_at >= ?",
+          ipHash,
+          now - 30 * 86400
+        ).first();
+        if (Number(ipRow?.n || 0) >= SECURITY_LIMITS.STARTER_GRANTS_PER_IP_30D) {
+          ipCapped = true;
+        }
+      }
       const marked = await sql("UPDATE users SET starter_granted=1 WHERE jtech_user_id=? AND starter_granted=0 RETURNING jtech_user_id", +id).first();
-      if (marked) {
+      if (marked && !ipCapped) {
+        const grant =
+          account.trust_level >= 2
+            ? CREDIT_RATES.STARTER_TL2
+            : account.trust_level >= 1
+              ? CREDIT_RATES.STARTER_TL1
+              : CREDIT_RATES.STARTER_TL0;
         await recordLedgerMutation(env, sql, makeId, {
           userId: +id,
           delta: grant,
@@ -765,6 +855,10 @@ async function broker(request, env, ctx) {
 
   // 3. Single-Use Code Exchange (backward compatible: returns {token, session_id, expires_at})
   if (route === "POST auth/exchange") {
+    if (ipHash !== null) {
+      const rl = await checkRateLimit(sql, "rl:aex:" + ipHash, SECURITY_LIMITS.AUTH_EXCHANGE_PER_IP_MIN, 60, now);
+      if (!rl.ok) return error(429, "Too many code exchange attempts. Wait a minute and try again.");
+    }
     if (!request.headers.get("content-type")?.startsWith("application/json") || Number(request.headers.get("content-length")) > 4096) {
       return invalid();
     }
@@ -856,6 +950,10 @@ async function broker(request, env, ctx) {
     const user = preRes[0]?.results?.[0] || null;
     if (!user || (allowedOwners && !allowedOwners.has(user.jtech_user_id))) {
       return error(401, "Sign in required.");
+    }
+    if (ipHash !== null || env.ENFORCE_LIVE_RL === "1") {
+      const rl = await checkRateLimit(sql, `rl:live:${user.jtech_user_id}`, SECURITY_LIMITS.LIVE_CHUNK_PER_USER_MIN, 60, now);
+      if (!rl.ok) return error(429, "Live chunk rate limit exceeded. Slow down slightly.");
     }
     if (!user.rotated_grace_until) {
       const sid = user.session_id || makeId("ses");
@@ -1079,7 +1177,13 @@ async function broker(request, env, ctx) {
         error,
         makeId,
         hash,
+        ctx,
       });
+    }
+    const xAdminKey = request.headers.get("x-admin-key") || "";
+    if (xAdminKey && ipHash !== null) {
+      const rl = await checkRateLimit(sql, `rl:afail:${ipHash}`, SECURITY_LIMITS.ADMIN_FAIL_PER_IP_15M, 900, now);
+      if (!rl.ok) return error(429, "Too many failed admin authentication attempts.");
     }
   }
 
@@ -1101,13 +1205,24 @@ async function broker(request, env, ctx) {
     const head = await env.R2_MODELS.head(FRONTIER_V4_MODEL.r2_key);
     if (!head) return error(503, "Frontier v4 weights are not staged yet.");
 
-    const recent = await sql(
-      "SELECT COUNT(*) AS n FROM telemetry_events WHERE user_id = ? AND kind = 'model_download' AND created_at >= ?",
+    const recentRetry = await sql(
+      "SELECT id FROM telemetry_events WHERE user_id = ? AND kind = 'model_download' AND created_at >= ? LIMIT 1",
       user.jtech_user_id,
-      now - 30 * 86400
+      now - 15 * 60
     ).first();
-    if (Number(recent?.n || 0) >= MODEL_DOWNLOADS_PER_30D) {
-      return error(429, "Monthly local model download limit reached. Contact support on JTech Forums if you need another copy.");
+    const isRetry = Boolean(recentRetry);
+
+    let grants30d = 0;
+    if (!isRetry) {
+      const recent = await sql(
+        "SELECT COUNT(*) AS n FROM telemetry_events WHERE user_id = ? AND kind = 'model_download' AND created_at >= ?",
+        user.jtech_user_id,
+        now - 30 * 86400
+      ).first();
+      grants30d = Number(recent?.n || 0);
+      if (grants30d >= MODEL_DOWNLOADS_PER_30D) {
+        return error(429, "Monthly local model download limit reached. Contact support on JTech Forums if you need another copy.");
+      }
     }
 
     const expiresAt = now + MODEL_DOWNLOAD_TTL_SEC;
@@ -1120,25 +1235,28 @@ async function broker(request, env, ctx) {
     if (!downloadUrl) {
       const signSecret = env.MODEL_SIGN_SECRET || env.EPHEMERAL_FETCH_SECRET;
       if (!signSecret) return error(503, "Model signing secret not configured.");
-      const sig = await hmacHex(signSecret, `model:v4:${user.jtech_user_id}:${expiresAt}`);
-      downloadUrl = `${reqOrigin}${base}models/v4/file?uid=${user.jtech_user_id}&exp=${expiresAt}&sig=${sig}`;
+      const ipTag = ipHash ? ipHash.slice(0, 12) : "any";
+      const sig = await hmacHex(signSecret, `model:v4:${user.jtech_user_id}:${expiresAt}:${ipTag}`);
+      downloadUrl = `${reqOrigin}${base}models/v4/file?uid=${user.jtech_user_id}&exp=${expiresAt}&sig=${sig}&ip=${ipTag}`;
     }
 
-    await sql(
-      "INSERT INTO telemetry_events(id, user_id, kind, payload_json, created_at) VALUES(?,?, 'model_download', ?, ?)",
-      makeId("mdl"),
-      user.jtech_user_id,
-      JSON.stringify({ model_id: FRONTIER_V4_MODEL.model_id, version: FRONTIER_V4_MODEL.version }),
-      now
-    ).run();
+    if (!isRetry) {
+      await sql(
+        "INSERT INTO telemetry_events(id, user_id, kind, payload_json, created_at) VALUES(?,?, 'model_download', ?, ?)",
+        makeId("mdl"),
+        user.jtech_user_id,
+        JSON.stringify({ model_id: FRONTIER_V4_MODEL.model_id, version: FRONTIER_V4_MODEL.version }),
+        now
+      ).run();
 
-    enqueueAdminWebhook(ctx, env, sql, "model.downloaded", {
-      user_id: user.jtech_user_id,
-      jtech_username: user.jtech_username,
-      trust_level: user.trust_level || 0,
-      version: FRONTIER_V4_MODEL.version,
-      grants_30d: Number(recent?.n || 0) + 1,
-    }, now);
+      enqueueAdminWebhook(ctx, env, sql, "model.downloaded", {
+        user_id: user.jtech_user_id,
+        jtech_username: user.jtech_username,
+        trust_level: user.trust_level || 0,
+        version: FRONTIER_V4_MODEL.version,
+        grants_30d: grants30d + 1,
+      }, now);
+    }
 
     return Response.json(
       {
@@ -1324,8 +1442,8 @@ async function broker(request, env, ctx) {
       if (mode !== "translate") return error(400, "JSON transcribe requests must use mode=translate.");
       direction = String(body.direction || "");
       if (!["yi-en", "en-yi"].includes(direction)) return error(400, "direction must be yi-en or en-yi.");
-      textInput = String(body.text || "").trim();
-      if (!textInput || textInput.length > 4096) return error(400, "Invalid text length.");
+      textInput = sanitizePromptText(body.text);
+      if (!textInput || textInput.length > SECURITY_LIMITS.MAX_TRANSLATE_CHARS) return error(400, "Invalid text length.");
       privateNote = body.private_note === true || body.private_note === 1;
     } else if (ct.startsWith("multipart/form-data")) {
       const form = await request.formData().catch(() => null);
@@ -1578,10 +1696,31 @@ async function broker(request, env, ctx) {
 
   if (route === "POST contribute/correct") {
     if (user.earning_frozen === 1) return error(403, "Credit earning is paused.");
+    const dayCorr = await sql(
+      "SELECT COUNT(*) AS n FROM contribute_corrections WHERE user_id = ? AND created_at >= ?",
+      user.jtech_user_id,
+      now - 86400
+    ).first();
+    if (Number(dayCorr?.n || 0) >= SECURITY_LIMITS.CORRECTIONS_PER_USER_DAY) {
+      return error(429, "Daily correction review limit reached. Come back tomorrow.");
+    }
+    if (ipHash !== null) {
+      const lastCorr = await sql(
+        "SELECT created_at FROM contribute_corrections WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
+        user.jtech_user_id
+      ).first();
+      if (lastCorr && now - Number(lastCorr.created_at || 0) < SECURITY_LIMITS.CORRECTION_COOLDOWN_SEC) {
+        return error(429, "Please slow down between reviews.");
+      }
+    }
     const body = (await request.json().catch(() => null)) ?? {};
     const clipId = String(body.clip_id || "");
     const text = String(body.text || "").trim();
-    const dwellMs = Math.max(0, Math.floor(Number(body.dwell_ms || 0)));
+    const rawDwell = Number(body.dwell_ms);
+    const dwellMs = Number.isFinite(rawDwell) && rawDwell > 0 ? Math.floor(rawDwell) : 0;
+    if (body.dwell_ms !== undefined && Number(body.dwell_ms) > 0 && dwellMs < SECURITY_LIMITS.CORRECTION_MIN_DWELL_MS) {
+      return error(400, "Please listen before submitting.");
+    }
     if (!SAFE_ID_RE.test(clipId) || !text || text.length > 4000) return error(400, "Invalid correction.");
     const clip = await sql("SELECT * FROM contribute_clips WHERE clip_id = ? AND status = 'open'", clipId).first();
     if (!clip) return error(404, "Clip not found or already closed.");
@@ -1622,12 +1761,13 @@ async function broker(request, env, ctx) {
       if (pass) {
         corrStatus = "accepted";
         await sql(
-          "INSERT INTO contribute_corrections(id, clip_id, user_id, corrected_text, dwell_ms, status, credits_awarded, created_at) VALUES(?,?,?,?,?,?,?,?)",
+          "INSERT INTO contribute_corrections(id, clip_id, user_id, corrected_text, dwell_ms, ip_hash, status, credits_awarded, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
           corrId,
           clipId,
           user.jtech_user_id,
           text,
           dwellMs,
+          ipHash,
           corrStatus,
           CREDIT_RATES.CORRECTION_REWARD,
           now
@@ -1644,12 +1784,13 @@ async function broker(request, env, ctx) {
       }
       corrStatus = "rejected";
       await sql(
-        "INSERT INTO contribute_corrections(id, clip_id, user_id, corrected_text, dwell_ms, status, credits_awarded, created_at) VALUES(?,?,?,?,?,?,0,?)",
+        "INSERT INTO contribute_corrections(id, clip_id, user_id, corrected_text, dwell_ms, ip_hash, status, credits_awarded, created_at) VALUES(?,?,?,?,?,?,?,0,?)",
         corrId,
         clipId,
         user.jtech_user_id,
         text,
         dwellMs,
+        ipHash,
         corrStatus,
         now
       ).run();
@@ -1657,18 +1798,19 @@ async function broker(request, env, ctx) {
     }
 
     await sql(
-      "INSERT INTO contribute_corrections(id, clip_id, user_id, corrected_text, dwell_ms, status, credits_awarded, created_at) VALUES(?,?,?,?,?,'pending',0,?)",
+      "INSERT INTO contribute_corrections(id, clip_id, user_id, corrected_text, dwell_ms, ip_hash, status, credits_awarded, created_at) VALUES(?,?,?,?,?,?,'pending',0,?)",
       corrId,
       clipId,
       user.jtech_user_id,
       text,
       dwellMs,
+      ipHash,
       now
     ).run();
 
     // Check 2-of-3 consensus agreement for normal / bench_pool clips
     const allSubs = (
-      await sql("SELECT id, user_id, corrected_text FROM contribute_corrections WHERE clip_id=? AND status='pending'", clipId).all()
+      await sql("SELECT id, user_id, ip_hash, corrected_text FROM contribute_corrections WHERE clip_id=? AND status='pending'", clipId).all()
     ).results || [];
     const counts = new Map();
     for (const s of allSubs) {
@@ -1677,7 +1819,8 @@ async function broker(request, env, ctx) {
     }
     const minAgree = clip.pool === "bench_pool" ? 3 : 2;
     for (const [, group] of counts.entries()) {
-      if (group.length >= minAgree) {
+      const distinctReviewers = new Set(group.map(s => s.ip_hash || "u:" + s.user_id)).size;
+      if (distinctReviewers >= minAgree) {
         const winningText = group[0].corrected_text;
         const claimed = await sql(
           "UPDATE contribute_clips SET status='consensus', consensus_text=? WHERE clip_id=? AND status='open' RETURNING clip_id",
@@ -1716,15 +1859,37 @@ async function broker(request, env, ctx) {
 
   if (route === "POST contribute/upload-url") {
     if (user.earning_frozen === 1) return error(403, "Credit earning is paused.");
+    const uploadMinTl = Number(await getSystemSetting(sql, "upload_min_tl", "0"));
+    if (Number.isFinite(uploadMinTl) && (user.trust_level || 0) < uploadMinTl) {
+      return error(403, `JTech Forums trust level ${uploadMinTl}+ is required to upload archives.`);
+    }
     const body = (await request.json().catch(() => null)) ?? {};
     const filename = String(body.filename || "").trim();
     const bytes = Number(body.bytes);
-    const userNote = String(body.user_note || "").slice(0, 1000);
+    const userNote = sanitizeUserNote(body.user_note, 1000);
     if (!filename || !filename.toLowerCase().endsWith(".zip") || filename.length > 180) {
       return error(400, "Filename must be a .zip archive.");
     }
     if (!Number.isInteger(bytes) || bytes < 4 || bytes > ZIP_LIMIT_BYTES) {
       return error(413, "ZIP archive must be between 4 bytes and 250 MiB.");
+    }
+    const pendingRow = await sql(
+      "SELECT COUNT(*) AS n FROM zip_submissions WHERE user_id = ? AND kind = 'zip' AND status IN ('uploading','review')",
+      user.jtech_user_id
+    ).first();
+    if (Number(pendingRow?.n || 0) >= SECURITY_LIMITS.UPLOADS_MAX_PENDING) {
+      return error(429, "Too many pending uploads awaiting review.");
+    }
+    const monthUploads = await sql(
+      "SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS total_bytes FROM zip_submissions WHERE user_id = ? AND kind = 'zip' AND created_at >= ?",
+      user.jtech_user_id,
+      now - 30 * 86400
+    ).first();
+    if (Number(monthUploads?.n || 0) >= SECURITY_LIMITS.UPLOADS_PER_USER_30D) {
+      return error(429, "Monthly ZIP upload limit reached.");
+    }
+    if (Number(monthUploads?.total_bytes || 0) + bytes > SECURITY_LIMITS.UPLOADS_MAX_BYTES_30D) {
+      return error(429, "Monthly ZIP upload bandwidth limit (500 MiB) reached.");
     }
     const submissionId = makeId("sub");
     const safeName = filename.replace(/[^A-Za-z0-9._-]/g, "_");
@@ -1744,14 +1909,15 @@ async function broker(request, env, ctx) {
     }
     if (!uploadUrl) return error(503, "ZIP upload storage not configured yet.");
     await sql(
-      `INSERT INTO zip_submissions(submission_id, user_id, filename, bytes, user_note, r2_key, status, created_at, updated_at)
-       VALUES(?,?,?,?,?,?, 'uploading', ?, ?)`,
+      `INSERT INTO zip_submissions(submission_id, user_id, kind, filename, bytes, user_note, r2_key, status, created_at, updated_at)
+       VALUES(?,?, 'zip', ?,?,?,?,?, ?, ?)`,
       submissionId,
       user.jtech_user_id,
       safeName,
       bytes,
       userNote,
       r2Key,
+      "uploading",
       now,
       now
     ).run();
@@ -1763,11 +1929,12 @@ async function broker(request, env, ctx) {
     const submissionId = String(body.submission_id || "");
     if (!SAFE_ID_RE.test(submissionId)) return error(400, "Invalid submission_id.");
     const sub = await sql(
-      "SELECT submission_id, filename, bytes, user_note, r2_key, status FROM zip_submissions WHERE submission_id = ? AND user_id = ?",
+      "SELECT submission_id, filename, bytes, user_note, r2_key, content_sha256, duplicate_of, status FROM zip_submissions WHERE submission_id = ? AND user_id = ?",
       submissionId,
       user.jtech_user_id
     ).first();
     if (!sub) return error(404, "Submission not found.");
+    let duplicateOf = sub.duplicate_of || null;
     if (sub.status === "uploading") {
       const usingPresignedS3 = Boolean(env.R2_ACCOUNT_ID && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY && env.R2_QUARANTINE_BUCKET);
       if (
@@ -1781,7 +1948,18 @@ async function broker(request, env, ctx) {
           return error(400, "Uploaded archive not found in quarantine storage.");
         }
       }
-      await sql("UPDATE zip_submissions SET status='review', updated_at=? WHERE submission_id=?", now, submissionId).run();
+      if (sub.content_sha256) {
+        const dup = await findDuplicateHash(sql, sub.content_sha256);
+        if (dup && dup.source_ref !== sub.submission_id) {
+          duplicateOf = dup.source_ref;
+        }
+      }
+      await sql(
+        "UPDATE zip_submissions SET status='review', duplicate_of=?, updated_at=? WHERE submission_id=?",
+        duplicateOf,
+        now,
+        submissionId
+      ).run();
       enqueueAdminWebhook(ctx, env, sql, "upload.finalized", {
         submission_id: submissionId,
         user_id: user.jtech_user_id,
@@ -1790,11 +1968,105 @@ async function broker(request, env, ctx) {
         filename: sub.filename,
         bytes: sub.bytes,
         user_note: sub.user_note || "",
+        ...(duplicateOf ? { duplicate_of: duplicateOf } : {}),
         review_path: `/api/v1/admin/uploads/${submissionId}`,
         download_path: `/api/v1/admin/uploads/${submissionId}/download`,
       }, now);
     }
-    return Response.json({ status: "review", submission_id: submissionId }, { headers });
+    return Response.json(
+      {
+        status: "review",
+        submission_id: submissionId,
+        ...(duplicateOf ? { duplicate_of: duplicateOf } : {}),
+      },
+      { headers }
+    );
+  }
+
+  if (route === "POST contribute/link") {
+    if (user.earning_frozen === 1) return error(403, "Credit earning is paused.");
+    const uploadMinTl = Number(await getSystemSetting(sql, "upload_min_tl", "0"));
+    if (Number.isFinite(uploadMinTl) && (user.trust_level || 0) < uploadMinTl) {
+      return error(403, `JTech Forums trust level ${uploadMinTl}+ is required to submit media links.`);
+    }
+    const dayLinks = await sql(
+      "SELECT COUNT(*) AS n FROM zip_submissions WHERE user_id = ? AND kind = 'link' AND created_at >= ?",
+      user.jtech_user_id,
+      now - 86400
+    ).first();
+    if (Number(dayLinks?.n || 0) >= SECURITY_LIMITS.LINKS_PER_USER_DAY) {
+      return error(429, "Daily link submission limit reached.");
+    }
+    const pendingLinks = await sql(
+      "SELECT COUNT(*) AS n FROM zip_submissions WHERE user_id = ? AND kind = 'link' AND status = 'review'",
+      user.jtech_user_id
+    ).first();
+    if (Number(pendingLinks?.n || 0) >= 5) {
+      return error(429, "Too many pending links awaiting review.");
+    }
+    const body = (await request.json().catch(() => null)) ?? {};
+    const normUrl = normalizeMediaUrl(body.url);
+    if (!normUrl) {
+      return error(400, "Invalid or unsupported media URL. Provide a public https:// link.");
+    }
+    const urlSha = await sha256Hex("url:" + normUrl);
+    if (await findDuplicateHash(sql, urlSha)) {
+      return error(409, "This link has already been submitted.");
+    }
+    const parsedUrl = new URL(normUrl);
+    const pathParts = parsedUrl.pathname.split("/").filter(Boolean);
+    const basePart = pathParts.length ? pathParts[pathParts.length - 1] : "";
+    const defaultTitle = basePart ? `${parsedUrl.hostname}/${basePart}` : parsedUrl.hostname;
+    const rawTitle = typeof body.title === "string" && body.title.trim() ? body.title : defaultTitle;
+    const title = sanitizeUserNote(rawTitle, 120) || parsedUrl.hostname.slice(0, 120);
+    const userNote = sanitizeUserNote(body.user_note, 1000);
+    const submissionId = makeId("lnk");
+    await sql(
+      `INSERT INTO zip_submissions(submission_id, user_id, kind, filename, source_url, bytes, user_note, r2_key, content_sha256, status, scan_status, created_at, updated_at)
+       VALUES(?,?, 'link', ?,?, 0, ?, '', ?, 'review', 'not_applicable', ?, ?)`,
+      submissionId,
+      user.jtech_user_id,
+      title,
+      normUrl,
+      userNote,
+      urlSha,
+      now,
+      now
+    ).run();
+    enqueueAdminWebhook(ctx, env, sql, "upload.link_submitted", {
+      submission_id: submissionId,
+      user_id: user.jtech_user_id,
+      jtech_username: user.jtech_username,
+      trust_level: user.trust_level || 0,
+      title,
+      source_url: normUrl,
+      user_note: userNote,
+      review_path: `/api/v1/admin/uploads/${submissionId}`,
+    }, now);
+    return Response.json(
+      {
+        status: "review",
+        kind: "link",
+        submission_id: submissionId,
+        normalized_url: normUrl,
+      },
+      { headers }
+    );
+  }
+
+  if (route === "GET contribute/submissions") {
+    const rows = (
+      await sql(
+        `SELECT submission_id, kind, filename, source_url, bytes, status, scan_status,
+                credits_awarded, admin_note, duplicate_of, created_at, updated_at
+           FROM zip_submissions
+          WHERE user_id = ?
+          ORDER BY created_at DESC
+          LIMIT 50`,
+        user.jtech_user_id
+      ).all()
+    ).results || [];
+    return Response.json({ submissions: rows }, { headers });
   }
 
   // 8. Opt-In Telemetry (Strictly Separate Default-OFF Toggles + Zero-Leak Diagnostics Guard!)
@@ -1838,7 +2110,7 @@ async function broker(request, env, ctx) {
 
   // 9. Admin Routes (Double-Gated: CF Access + ADMIN_JTECH_USER_IDS)
   if (route.includes(" admin/")) {
-    return await handleAdminRoutes({ request, route, url, env, sql, user, now, headers, error, makeId, hash });
+    return await handleAdminRoutes({ request, route, url, env, sql, user, now, headers, error, makeId, hash, ctx });
   }
 
   return error(404, "Not found");

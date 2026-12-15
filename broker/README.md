@@ -51,6 +51,11 @@ buckets, or running `cf deploy`.
      private owner-only Worker rollout)*: alters `users` and `auth_sessions` and
      adds `jobs`, `contribute_*`, `zip_submissions`, `telemetry_events`,
      `bench_*`, and `system_kv`.
+   - `migrations/0004_launch_security.sql` *(additive launch security & dedupe)*:
+     adds `rate_limits` and `known_media_hashes`, `signup_ip_hash` on `users`,
+     `audio_sha256` on `contribute_clips`, `ip_hash` on `contribute_corrections`,
+     and `kind`, `source_url`, `content_sha256`, `duplicate_of`,
+     `user_notified_at` on `zip_submissions`.
 2. **Private Preview Gate (`PRIVATE_ALLOWED_JTECH_USER_IDS`):**
    - When set (currently `"43"` in `cloudflare.config.ts`), public rankings
      return `404`, non-owner JTech logins are rejected `403` before creating any
@@ -79,14 +84,17 @@ buckets, or running `cf deploy`.
    - `WATERMARK_SECRET` (live Worker Secret — 256-bit HMAC key for 64-bit zero-harm watermark)
    - `MODEL_SIGN_SECRET` (optional Worker Secret — dedicated HMAC key for `/api/v1/models/v4/file`; defaults to `EPHEMERAL_FETCH_SECRET`)
    - `ADMIN_JTECH_USER_IDS` (live Worker Secret — numeric JTech admin IDs)
+   - `CF_ACCESS_ENABLED` (Worker Var/Secret — set `"1"` when Cloudflare Access protects `/api/v1/admin/*`; otherwise spoofed `cf-access-authenticated-user-email` headers are ignored)
    - `ADMIN_API_SECRET` (live Worker Secret — 256-bit `X-Admin-Key` for headless ops agents & webhook signing)
+   - `JTECH_API_KEY` & `JTECH_API_USERNAME` (optional Worker Secrets — enable JTech Forums Discourse PM notifications on submission review and `POST /api/v1/admin/users/{id}/notify`)
    - `ADMIN_WEBHOOK_URL` (optional Worker Secret or runtime `system_kv.admin_webhook_url` — HTTPS receiver, Discord, or Slack webhook)
    - `ADMIN_WEBHOOK_SECRET` (optional Worker Secret — dedicated HMAC key for `X-3Yiddish-Signature`; defaults to `ADMIN_API_SECRET`)
    - `STARTER_CREDITS` (unset while private owner-only preview is active; set `"1"` at launch)
    - `SCANNER_SECRET`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
      `R2_SECRET_ACCESS_KEY`, `R2_QUARANTINE_BUCKET` (optional for direct SigV4 ZIP uploads / external scanner)
 5. **Cloudflare Access:** Protect `/api/v1/admin/*` and `/admin*` so Cloudflare
-   injects `cf-access-authenticated-user-email`.
+   injects `cf-access-authenticated-user-email`, and set `CF_ACCESS_ENABLED=1`
+   on the Worker so only Access-protected deployments trust that header.
 6. Keep request URL logging off; never log redirect URLs, callback queries, or
    bearer tokens.
 
@@ -144,6 +152,8 @@ buckets, or running `cf deploy`.
   `.zip`) → `200 {submission_id, upload_url}` (SigV4 presigned R2 PUT, 20 min TTL,
   fixed `Content-Length` + `Content-Type: application/zip`, no bearer/redirects).
 - `POST /api/v1/contribute/finalize` — `{submission_id}` → `200 {status: "review", submission_id}`.
+- `POST /api/v1/contribute/link` — `{source_url, filename?, user_note?}` → `200 {status: "review", submission_id, duplicate_of?}` (public `https://` media link submission, normalized & deduplicated without server-side fetching).
+- `GET /api/v1/contribute/submissions` — list the signed-in user's ZIP & link submissions and review statuses.
 
 ### Frozen Phase 4 Additions (Native Client + Vue 3 Frontend)
 
@@ -183,25 +193,32 @@ buckets, or running `cf deploy`.
 ### Agent-Ready Admin API & Signed Webhooks (`/api/v1/admin/*`)
 
 Accepts either:
-1. Signed-in JTech admin Bearer session (`jtech_user_id` in `ADMIN_JTECH_USER_IDS`) + (`cf-access-authenticated-user-email` OR `X-Admin-Key: <ADMIN_API_SECRET>`), or
+1. Signed-in JTech admin Bearer session (`jtech_user_id` in `ADMIN_JTECH_USER_IDS`) + ((`CF_ACCESS_ENABLED=1` and `cf-access-authenticated-user-email`) OR `X-Admin-Key: <ADMIN_API_SECRET>`), or
 2. Headless ops agent header `X-Admin-Key: <ADMIN_API_SECRET>` (constant-time SHA-256 check) + optional `X-Admin-Actor: <name>` for immutable `admin_audit_log` attribution.
 
-- **Observability & Users:**
+Use `broker/scripts/3y-admin.py` (CLI wrapper using `X-Admin-Key`) for agent triage, upload/clip review, dedupe checks, and clip exports.
+
+- **Observability, Triage & Users:**
   - `GET /api/v1/admin/overview` — 1-call live snapshot (users, 24h jobs/audio minutes, 24h credits, uploads, clips, model downloads, ops switches & webhook status).
+  - `GET /api/v1/admin/inbox` — 1-call agent triage feed (`security_notice` untrusted-input warning, `pending_uploads`, `pending_clips`, `frozen_users`, 24h diagnostics & model download counts).
+  - `GET /api/v1/admin/telemetry?kind=&limit=100` — inspect `telemetry_events` joined with `users.jtech_username` and parsed `payload`.
   - `GET /api/v1/admin/users?q=<query>&limit=50` & `GET /api/v1/admin/users/{id}` — search users & inspect full dossier (profile, ledger, jobs, uploads, sessions).
   - `POST /api/v1/admin/users/{id}/adjust` — `{delta?, reason?, dispute?, earning_frozen?, banned?}` → `200`.
+  - `POST /api/v1/admin/users/{id}/notify` — `{title, message}` → sends an optional JTech Forums PM via `JTECH_API_KEY`/`JTECH_API_USERNAME` and audits `notify_user`.
   - `GET /api/v1/admin/jobs?status=&mode=&user_id=&limit=50` — recent hosted job metadata (respects Private Note zero-retention).
-- **Uploaded Media & Clip Review:**
-  - `GET /api/v1/admin/uploads?status=review|uploading|approved|rejected|all` & `GET /api/v1/admin/uploads/{id}` — list & inspect ZIP submissions (`r2_present`, parsed `scan_summary`).
-  - `GET /api/v1/admin/uploads/{id}/download` — stream quarantined ZIP archive directly from `R2_QUARANTINE`.
-  - `POST /api/v1/admin/uploads/{id}/approve` (`{credits: 100..10000, clean_minutes?, note?, delete_quarantine?}`) & `POST /api/v1/admin/uploads/{id}/reject` (`{reason?, delete_quarantine?: true}`).
+- **Uploaded Media, Dedupe & Clip Review:**
+  - `GET /api/v1/admin/uploads?status=review|uploading|approved|rejected|all&kind=zip|link` & `GET /api/v1/admin/uploads/{id}` — list & inspect ZIP and link submissions (`kind`, `source_url`, `content_sha256`, `duplicate_of`, `user_notified_at`, `r2_present`, parsed `scan_summary`).
+  - `GET /api/v1/admin/uploads/{id}/download` — stream quarantined ZIP archive directly from `R2_QUARANTINE` (returns `400` for link submissions).
+  - `POST /api/v1/admin/uploads/{id}/approve` (`{credits: 100..10000, clean_minutes?, note?, delete_quarantine?, notify?}`) & `POST /api/v1/admin/uploads/{id}/reject` (`{reason?, delete_quarantine?: true, notify?}`) — registers approved content/entry hashes in `known_media_hashes` and sends an optional JTech PM unless `notify: false`.
+  - `POST /api/v1/admin/dedupe/check` (`{hashes?, urls?}`) & `POST /api/v1/admin/dedupe/register` (`{items: [{sha256, source_type, source_ref}]}`) — batch media hash & canonicalized URL deduplication against `known_media_hashes`, `zip_submissions`, and `contribute_clips`.
   - `GET /api/v1/admin/clips?status=open|consensus|sealed|rejected|all`, `GET /api/v1/admin/clips/{id}`, `GET /api/v1/admin/clips/{id}/audio` — inspect & stream opt-in shared audio clips and community corrections directly from `R2_CONTRIBUTE`.
+  - `GET /api/v1/admin/export/clips?status=consensus&since=0&limit=500` — incremental training manifest ordered ascending by `created_at` (`text = consensus_text || draft_text`).
   - `POST /api/v1/admin/clips/{id}/review` — `{action: "approve"|"reject"|"make_canary", gold_text?, seal_slice?, acceptable_variants?, reward_credits?, delete_audio?}`.
   - `POST /api/v1/admin/clips/seed` — multipart upload to seed new review clips or gold canaries into `R2_CONTRIBUTE`.
   - `POST /api/v1/admin/benchmark/seal` — `{clip_id, slice, gold_text, acceptable_variants?}` → `200`.
 - **Ops Switches, Webhooks & Audit:**
-  - `GET /api/v1/admin/ops` & `POST /api/v1/admin/ops` — `{hosted_paused?, daily_spend_cap_cents?, model_downloads_paused?, model_download_min_tl?, admin_webhook_url?}`.
+  - `GET /api/v1/admin/ops` & `POST /api/v1/admin/ops` — `{hosted_paused?, daily_spend_cap_cents?, model_downloads_paused?, model_download_min_tl?, upload_min_tl?, admin_webhook_url?}` (also reports `jtech_pm_configured`).
   - `POST /api/v1/admin/webhooks/test` — sends a signed `admin.test` webhook immediately.
   - `GET /api/v1/admin/audit-log?limit=200` — immutable audit trail of all admin/agent actions.
 - **Signed Webhook Events (`X-3Yiddish-Event`, `X-3Yiddish-Timestamp`, `X-3Yiddish-Signature: sha256=...`):**
-  Non-blocking `ctx.waitUntil` delivery (auto-formats Discord & Slack webhooks, raw JSON for custom agent receivers) on `upload.finalized`, `upload.scanned`, `clip.shared`, `clip.consensus`, `user.canary_frozen`, `model.downloaded`, `ops.spend_cap_hit`, and `admin.test`.
+  Non-blocking `ctx.waitUntil` delivery (auto-formats Discord & Slack webhooks, raw JSON for custom agent receivers) on `upload.finalized`, `upload.link_submitted`, `upload.scanned`, `clip.shared`, `clip.consensus`, `user.canary_frozen`, `model.downloaded`, `ops.spend_cap_hit`, and `admin.test`.

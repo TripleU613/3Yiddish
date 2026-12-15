@@ -33,8 +33,12 @@ export function isValidWebhookUrl(raw) {
 
 function summarizeEvent(event, data) {
   switch (event) {
-    case "upload.finalized":
-      return `[3Yiddish] New ZIP upload ready for review: ${data.filename} (${Math.round((data.bytes || 0) / 1024)} KiB) from @${data.jtech_username || data.user_id} — id=${data.submission_id}`;
+    case "upload.finalized": {
+      const dupSuffix = data.duplicate_of ? ` (DUPLICATE of ${data.duplicate_of})` : "";
+      return `[3Yiddish] New ZIP upload ready for review: ${data.filename} (${Math.round((data.bytes || 0) / 1024)} KiB) from @${data.jtech_username || data.user_id} — id=${data.submission_id}${dupSuffix}`;
+    }
+    case "upload.link_submitted":
+      return `[3Yiddish] New link submission ready for review: ${data.filename || data.source_url} from @${data.jtech_username || data.user_id} — id=${data.submission_id}`;
     case "upload.scanned":
       return `[3Yiddish] ZIP scan finished (${data.scan_status}) for submission ${data.submission_id}`;
     case "clip.shared":

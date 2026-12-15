@@ -1,7 +1,11 @@
+import hashlib
 import io
+import json
 import math
 import stat
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -137,6 +141,80 @@ class TestZipScanner(unittest.TestCase):
                 res = scan_zip(zp)
             self.assertEqual(res["scan_status"], "rejected")
             self.assertEqual(res["summary"]["reason"], "zip_bomb_size")
+
+    def test_file_hashes_and_internal_duplicates(self):
+        wav = make_wav_bytes(0.25, 16000)
+        note = "שלום עליכם".encode("utf-8")
+        wav_sha = hashlib.sha256(wav).hexdigest()
+        note_sha = hashlib.sha256(note).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            zp = Path(td) / "dups.zip"
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("a/take1.wav", wav)
+                zf.writestr("b/take1_copy.wav", wav)
+                zf.writestr("notes.txt", note)
+            res = scan_zip(zp)
+            self.assertEqual(res["scan_status"], "clean")
+            summary = res["summary"]
+            self.assertEqual(
+                summary["file_hashes"],
+                [
+                    {"name": "a/take1.wav", "sha256": wav_sha, "bytes": len(wav)},
+                    {"name": "b/take1_copy.wav", "sha256": wav_sha, "bytes": len(wav)},
+                    {"name": "notes.txt", "sha256": note_sha, "bytes": len(note)},
+                ],
+            )
+            self.assertEqual(
+                summary["internal_duplicates"],
+                [
+                    {
+                        "name": "b/take1_copy.wav",
+                        "duplicate_of": "a/take1.wav",
+                        "sha256": wav_sha,
+                    }
+                ],
+            )
+            self.assertEqual(summary["known_duplicates"], [])
+
+    def test_file_hashes_capped_at_500(self):
+        with tempfile.TemporaryDirectory() as td:
+            zp = Path(td) / "many.zip"
+            with zipfile.ZipFile(zp, "w") as zf:
+                for i in range(505):
+                    zf.writestr(f"f_{i:04d}.txt", f"item-{i}".encode("utf-8"))
+            res = scan_zip(zp)
+            self.assertEqual(res["scan_status"], "clean")
+            self.assertEqual(res["summary"]["entries_total"], 505)
+            self.assertEqual(len(res["summary"]["file_hashes"]), 500)
+
+    def test_known_hashes_cli_matching(self):
+        wav = make_wav_bytes(0.25, 16000)
+        note = b"unique transcript"
+        wav_sha = hashlib.sha256(wav).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            zp = Path(td) / "known.zip"
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("clip.wav", wav)
+                zf.writestr("notes.txt", note)
+            hashes_file = Path(td) / "known_hashes.txt"
+            hashes_file.write_text(
+                f"# known archive hashes\n{wav_sha.upper()}\n{'0' * 64}\n",
+                encoding="utf-8",
+            )
+            scanner_script = Path(zip_scanner.__file__).resolve()
+            proc = subprocess.run(
+                [sys.executable, str(scanner_script), str(zp), "--known-hashes", str(hashes_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["scan_status"], "clean")
+            self.assertEqual(
+                res["summary"]["known_duplicates"],
+                [{"name": "clip.wav", "sha256": wav_sha}],
+            )
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ from handler import (
     ValidationError,
     _normalize_words,
     _safe_audio_suffix,
+    sanitize_translate_text,
 )
 
 MAX_TRANSLATE_CHARS = min(4096, _HANDLER_MAX_TRANSLATE_CHARS)
@@ -284,7 +285,7 @@ class InferHandler(BaseHTTPRequestHandler):
                 text = req.get("text")
                 if not isinstance(text, str):
                     raise ValidationError("text must be a string")
-                trimmed = text.strip()
+                trimmed = sanitize_translate_text(text)
                 if not trimmed or len(trimmed) > MAX_TRANSLATE_CHARS:
                     raise ValidationError("Invalid text length")
                 self.server.gate.acquire(priority=0)
