@@ -46,8 +46,16 @@ impl Balance {
         // Never replace a draft, contribution form or unrelated dialog.
         if matches!(
             u.get_panel().as_str(),
-            "" | "Account" | "Credits" | "JTech Forums" | "Devices" | "Hosted privacy"
-                | "Notifications" | "My submissions"
+            "" | "Account"
+                | "Credits"
+                | "Credit history"
+                | "JTech Forums"
+                | "Devices"
+                | "Hosted privacy"
+                | "Hosted job"
+                | "Local model"
+                | "Notifications"
+                | "My submissions"
         ) && u.get_answer().is_empty()
         {
             panel(

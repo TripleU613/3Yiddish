@@ -1,4 +1,10 @@
 slint::include_modules!();
+
+/// Matches `src/chat.rs::platform()`: local chat runs desktop-only helper
+/// binaries (`llama-server` + `3yiddish-translate`), not on Android or Intel Mac.
+pub(crate) const CHAT_AVAILABLE: bool =
+    !cfg!(target_os = "android") && !(cfg!(target_os = "macos") && cfg!(target_arch = "x86_64"));
+
 #[cfg(target_os = "android")]
 mod android;
 mod audio;
@@ -634,15 +640,9 @@ impl State {
     }
 
     fn refresh_balance(&mut self, u: &AppWindow, hosted: Hosted) {
-        // Leave a usable account panel even when the first balance request
-        // fails after a successful browser login.
-        panel(
-            u,
-            "JTech Forums",
-            "",
-            "",
-            &["Refresh balance", "Log in with JTech Forums", "Log out"],
-        );
+        // Show the Account skeleton without flashing a sign-in button; if the
+        // request fails, `apply` restores recovery actions on this panel.
+        panel(u, "JTech Forums", "", "", &[]);
         self.read_balance(u, "Refreshing balance", async move {
             let (user, balance, prefs) = hosted.ledger().await?.summary();
             Ok(Update::Account(user, balance, prefs))
@@ -909,6 +909,29 @@ impl State {
                 return Ok(());
             }
             self.batch_failed(u);
+            if slint::Model::row_count(&u.get_actions()) == 0
+                && u.get_results().is_empty()
+                && u.get_prompt().is_empty()
+                && slint::Model::row_count(&u.get_device_rows()) == 0
+                && slint::Model::row_count(&u.get_credit_rows()) == 0
+            {
+                let current_panel = u.get_panel().to_string();
+                let fallback: Option<&[&str]> = match current_panel.as_str() {
+                    "JTech Forums" => {
+                        Some(&["Refresh balance", "Log in with JTech Forums", "Log out"])
+                    }
+                    "Credits" | "Credit history" => Some(&["Credit history", "Account"]),
+                    "Devices" => Some(&["Devices", "Account"]),
+                    "Notifications" => Some(&["Notifications", "Account"]),
+                    "My submissions" => Some(&["My submissions", "Contribute"]),
+                    "Local model" => Some(&["Local model", "Account"]),
+                    "Review clip" => Some(&["Correct a clip", "Contribute"]),
+                    _ => None,
+                };
+                if let Some(actions) = fallback {
+                    panel(u, &current_panel, "Could not load. Try again.", "", actions);
+                }
+            }
         }
         match event? {
             Update::Consent => playground::consent(u),
@@ -1970,6 +1993,11 @@ impl State {
                 }
             }
             "Switch chat / transcription" => {
+                if !CHAT_AVAILABLE && !self.current().chatting {
+                    u.info("Local chat is only available on desktop.".into());
+                    close(u);
+                    return Ok(());
+                }
                 self.remember_side(u);
                 self.current().switch();
                 self.show_side(u);
@@ -2161,6 +2189,11 @@ impl State {
                 u.set_results(serde_json::to_string_pretty(value)?.into());
             }
             "Local chat" => {
+                if !CHAT_AVAILABLE {
+                    u.info("Local chat is only available on desktop.".into());
+                    close(u);
+                    return Ok(());
+                }
                 if !self.current().chatting {
                     self.command(u, "Switch chat / transcription")?;
                 }
@@ -2327,22 +2360,23 @@ impl State {
             }
             "Credit history" => {
                 let h = hosted()?;
-                panel(u, "Credits", "", "", &["Credit history", "Account"]);
+                panel(u, "Credit history", "", "", &[]);
                 self.read_balance(u, "Loading credit history", async move {
                     Ok(Update::Ledger(h.ledger().await?))
                 });
             }
             "Account" | "Refresh balance" => {
                 self.devices.clear();
-                panel(
-                    u,
-                    "JTech Forums",
-                    "Use your JTech account to transcribe audio and earn credits.",
-                    "",
-                    &["Log in with JTech Forums"],
-                );
                 if let Some(t) = token()? {
                     self.refresh_balance(u, Hosted::new(t)?);
+                } else {
+                    panel(
+                        u,
+                        "JTech Forums",
+                        "Use your JTech account to transcribe audio and earn credits.",
+                        "",
+                        &["Log in with JTech Forums"],
+                    );
                 }
             }
             "Log in with JTech Forums" => {
@@ -2375,6 +2409,7 @@ impl State {
             }
             "Notifications" => {
                 let h = hosted()?;
+                panel(u, "Notifications", "", "", &[]);
                 self.named_job(u, "Loading notifications", async move {
                     Ok(Update::Notifications(h.notifications().await?))
                 });
@@ -2388,6 +2423,7 @@ impl State {
             }
             "Local model" => {
                 let h = hosted()?;
+                panel(u, "Local model", "", "", &[]);
                 self.named_job(u, "Checking local model", async move {
                     Ok(Update::GatedModel(h.latest_model().await?))
                 });
@@ -2441,6 +2477,7 @@ impl State {
             }
             "My submissions" => {
                 let h = hosted()?;
+                panel(u, "My submissions", "", "", &[]);
                 self.named_job(u, "Loading submissions", async move {
                     Ok(Update::Submissions(h.submissions().await?))
                 });
@@ -2474,6 +2511,7 @@ impl State {
             }
             "Correct a clip" => {
                 let h = hosted()?;
+                panel(u, "Review clip", "", "", &[]);
                 self.named_job(u, "Loading clip", async move {
                     Ok(Update::Clip(h.clip().await?))
                 });
@@ -2590,6 +2628,11 @@ impl State {
                 self.command(u, "Sessions")?;
             }
             "New session" | "New chat" => {
+                if c == "New chat" && !CHAT_AVAILABLE {
+                    u.info("Local chat is only available on desktop.".into());
+                    close(u);
+                    return Ok(());
+                }
                 self.sessions.push(Session {
                     local: u.get_service() == "Local",
                     ..Default::default()
@@ -2826,6 +2869,11 @@ impl State {
                     return Ok(());
                 }
                 if u.get_mode() == "Chat" {
+                    if !CHAT_AVAILABLE {
+                        anyhow::bail!(
+                            "Local chat is only available on desktop. Switch to Transcribe or Translate."
+                        );
+                    }
                     if audio.is_none() && text == "/clear" {
                         u.set_draft("".into());
                         return self.command(u, "Clear chat context");

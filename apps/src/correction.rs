@@ -32,6 +32,25 @@ pub(super) fn rtl(text: &str) -> bool {
     unicode_bidi::get_base_direction_full(text) == unicode_bidi::Direction::Rtl
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '\u{0591}'..='\u{05C7}' | '\u{05F3}' | '\u{05F4}')
+}
+
+/// Byte span of the word's non-punctuation core so bidi neutral punctuation
+/// (e.g. `world!`, `3Yiddish.`, `טאָג,`) cannot shift highlights across runs.
+fn core_span(word: &str) -> (usize, usize) {
+    let start = word.find(is_word_char).unwrap_or(0);
+    let end = word
+        .rfind(is_word_char)
+        .map(|i| i + word[i..].chars().next().map_or(0, char::len_utf8))
+        .unwrap_or(word.len());
+    if start < end {
+        (start, end)
+    } else {
+        (0, word.len())
+    }
+}
+
 fn marks<'a>(
     text: &str,
     source: Option<&serde_json::Value>,
@@ -43,23 +62,54 @@ fn marks<'a>(
             return vec![];
         }
     }
-    let mut scores = source
+    let scores: Vec<Option<f32>> = source
         .filter(|v| v["text"].as_str() == Some(&original))
-        .map(|v| super::client::export::confidence(&original, v));
+        .map(|v| super::client::export::confidence(&original, v).collect())
+        .unwrap_or_default();
+    // Chunk-level engines (e.g. Frontier) repeat one scalar score on every word.
+    // Ignore uniform scores so an entire transcript is never marked uncertain.
+    let mut valid_scores = scores.iter().copied().flatten();
+    let uniform_score = if let Some(first_score) = valid_scores.next() {
+        let mut count = 1usize;
+        let mut same = true;
+        for s in valid_scores {
+            count += 1;
+            if (s - first_score).abs() > f32::EPSILON {
+                same = false;
+                break;
+            }
+        }
+        count >= 2 && same
+    } else {
+        false
+    };
+    const MAX_LOW_CONFIDENCE_MARKS: usize = 120;
+    let mut low_count = 0usize;
     text.split_whitespace()
         .zip(original.split_whitespace())
-        .filter_map(|(word, before)| {
-            let score = scores.as_mut().and_then(|s| s.next()).flatten();
+        .enumerate()
+        .filter_map(|(idx, (word, before))| {
+            let score = if uniform_score {
+                None
+            } else {
+                scores.get(idx).copied().flatten()
+            };
             let corrected = word != before;
-            if !corrected && !score.is_some_and(|p| p < 0.7) {
-                return None;
+            if !corrected {
+                if !score.is_some_and(|p| p < 0.7) || low_count >= MAX_LOW_CONFIDENCE_MARKS {
+                    return None;
+                }
+                low_count += 1;
             }
-            let first = word.as_ptr() as usize - text.as_ptr() as usize;
+            let base = word.as_ptr() as usize - text.as_ptr() as usize;
+            let (trim_start, trim_end) = core_span(word);
+            let first = base + trim_start;
+            let last = base + trim_end;
             Some(super::ReviewMark {
                 token: word.into(),
-                rtl: rtl(word),
+                rtl: rtl(&word[trim_start..trim_end]),
                 first: first as i32,
-                last: (first + word.len()) as i32,
+                last: last as i32,
                 corrected,
             })
         })
@@ -301,5 +351,27 @@ mod tests {
         }
         assert_eq!(word(&text, 1), None);
         assert_eq!(word(&text, text.len()).unwrap().1, "גוטן");
+    }
+
+    #[test]
+    fn marks_trim_outer_punctuation_and_ignore_uniform_chunk_scores() {
+        let text = "טאָג, world! 3Yiddish.";
+        let varied = serde_json::json!({"text": text, "words": [
+            {"word": "טאָג,", "confidence": 0.4},
+            {"word": "world!", "confidence": 0.5},
+            {"word": "3Yiddish.", "confidence": 0.6}
+        ]});
+        let got = marks(text, Some(&varied), std::iter::empty());
+        let slices: Vec<&str> = got
+            .iter()
+            .map(|m| &text[m.first as usize..m.last as usize])
+            .collect();
+        assert_eq!(slices, ["טאָג", "world", "3Yiddish"]);
+        let uniform = serde_json::json!({"text": text, "words": [
+            {"word": "טאָג,", "confidence": 0.55},
+            {"word": "world!", "confidence": 0.55},
+            {"word": "3Yiddish.", "confidence": 0.55}
+        ]});
+        assert!(marks(text, Some(&uniform), std::iter::empty()).is_empty());
     }
 }

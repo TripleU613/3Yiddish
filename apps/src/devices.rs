@@ -70,7 +70,7 @@ impl State {
         match action {
             "Devices" => {
                 let h = hosted()?;
-                panel(u, "Account", "", "", &["Devices", "Account"]);
+                panel(u, "Devices", "", "", &[]);
                 self.job(u, async move { Ok(Update::Devices(h.devices().await?)) });
             }
             "Renew session" => {

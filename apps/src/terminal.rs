@@ -22,6 +22,8 @@ fn image(buf: RgbaImage) -> Image {
 pub fn bind(ui: &AppWindow) -> impl FnMut(&AppWindow) + use<> {
     ui.global::<super::Terminal>()
         .set_desktop(!cfg!(target_os = "android"));
+    ui.global::<super::Terminal>()
+        .set_chat_available(super::CHAT_AVAILABLE);
     // Cover Hebrew marks, Yiddish ligatures and presentation forms even in mixed LTR text.
     ui.global::<super::Terminal>().on_has_hebrew(|text| {
         text.chars()
