@@ -92,10 +92,6 @@ impl Hold {
 }
 
 pub(super) fn toggle(state: &mut Screen, demo: bool) {
-    if state.hub.hosted {
-        super::hub::choose(state, super::hub::Action::LivePrompt(true));
-        return;
-    }
     if state.live.is_none() {
         super::start_live(state, demo);
     }

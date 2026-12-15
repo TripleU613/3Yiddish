@@ -9,6 +9,7 @@ use anyhow::Result;
 #[derive(Default)]
 pub(super) struct Dictation {
     pub(super) draft: bool,
+    pub(super) hosted: Option<three_yiddish_client::Hosted>,
     #[cfg(not(target_os = "android"))]
     helper: Option<Helper>,
     #[cfg(not(target_os = "android"))]
@@ -82,7 +83,11 @@ impl State {
                 panel(
                     u,
                     c,
-                    "Record into your current draft using a running local engine. Review the words before sending.",
+                    if u.get_service() == "Hosted" {
+                        "Hosted dictation uploads audio and uses credits. Review the draft before sending. Desktop dictation stays local."
+                    } else {
+                        "Dictate with the local engine. Review the draft before sending."
+                    },
                     "",
                     &[
                         "Dictate into draft",

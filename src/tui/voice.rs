@@ -143,6 +143,23 @@ pub(super) fn finish_recording(state: &mut Screen, tx: &mpsc::UnboundedSender<Up
     let Some(recorder) = state.recording.take() else {
         return;
     };
+    if std::mem::take(&mut state.dictating) {
+        state.busy = true;
+        state.notice = "Transcribing dictation…".into();
+        let hosted = state.hub.hosted;
+        let local = state.hub.local_api.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let wav = tokio::task::spawn_blocking(move || crate::asr::wav(&recorder.stop()?))
+                    .await??;
+                super::hub::dictate(hosted, local, wav).await
+            }
+            .await;
+            let _ = tx.send(Update::Dictated(result.map_err(|e| e.to_string())));
+        });
+        return;
+    }
     let Some(path) = state.recording_path.take() else {
         return;
     };

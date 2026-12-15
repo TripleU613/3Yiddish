@@ -30,7 +30,7 @@ Use the first 100 entries, with public metadata only. Never commit that snapshot
 THREE_YIDDISH_APP_RELEASES=/path/to/releases.json npm run build
 ```
 
-The build selects the highest stable `app-vMAJOR.MINOR.PATCH` per supported
+The build selects the highest stable `vMAJOR.MINOR.PATCH` per supported
 package and embeds its exact tag, filename, byte count and SHA-256. An invalid
 size or missing digest for a selected asset fails the build. See
 [package names](../docs/client-parity.md#native-app-updates). Publish the static

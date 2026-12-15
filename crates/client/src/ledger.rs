@@ -28,6 +28,12 @@ pub struct Ledger {
     pub jtech_username: String,
     pub balance_credits: i64,
     pub daily_audio_limit_min: u32,
+    #[serde(default)]
+    pub unread_notifications: u64,
+    #[serde(default)]
+    pub pending_submissions: u64,
+    #[serde(default)]
+    pub earning_frozen: bool,
     pub entries: Vec<Entry>,
     pub preferences: Option<super::privacy::Preferences>,
 }
@@ -79,11 +85,15 @@ impl Entry {
         match self.reason.as_str() {
             "starter_grant" => "Welcome credits",
             "translate_spend" => "Translation",
+            "translate_refund" => "Translation refund",
+            "live_stt_spend" => "Live transcription",
+            "live_speech_en_spend" => "Live speech to English",
             "stt_hold" => "Transcription hold",
             "speech_en_hold" => "Speech to English hold",
             "stt_refund" => "Transcription refund",
             "speech_en_refund" => "Speech to English refund",
             "correction_reward" => "Transcript correction",
+            "clip_review_bonus" => "Clip review bonus",
             "zip_reward" => "Archive approved",
             "sharing_cashback" => "Sharing cashback",
             "dispute_refund" => "Dispute refund",
@@ -109,4 +119,23 @@ fn groups_credit_amounts_without_rounding() {
     assert_eq!(entry.balance_label(), "Balance 12,345");
     entry.delta = -1_234;
     assert_eq!(entry.change(), "-1,234");
+}
+
+#[test]
+fn maps_ledger_reasons_to_human_labels() {
+    for (reason, expected) in [
+        ("live_stt_spend", "Live transcription"),
+        ("live_speech_en_spend", "Live speech to English"),
+        ("translate_refund", "Translation refund"),
+        ("clip_review_bonus", "Clip review bonus"),
+        ("unknown_future_reason", "Other activity"),
+    ] {
+        let entry = Entry {
+            delta: 0,
+            balance_after: 0,
+            reason: reason.into(),
+            created_at: 0,
+        };
+        assert_eq!(entry.label(), expected);
+    }
 }

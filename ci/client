@@ -18,19 +18,9 @@ case "${1:-all}" in
     ;;
   android)
     bash apps/android/build.sh arm64-v8a x86_64
-    python3 - <<'PY'
-from zipfile import ZipFile
-with ZipFile("apps/android/build/3Yiddish-debug.apk") as apk:
-    expected = {"classes.dex", "AndroidManifest.xml"}
-    for abi in ("arm64-v8a", "x86_64"):
-        for lib in ("libyiddish.so", "lib3yiddish_cli.so", "libc++_shared.so"):
-            expected.add(f"lib/{abi}/{lib}")
-    for name in sorted(expected):
-        if not apk.getinfo(name).file_size:
-            raise SystemExit(f"Empty APK entry: {name}")
-    bad = apk.testzip()
-    if bad:
-        raise SystemExit(f"Corrupt APK entry: {bad}")
+    PYTHONPATH=apps/android python3 - <<'PY'
+from sign import BUILD, check_contents
+check_contents(BUILD / "3Yiddish-debug.apk")
 PY
     ;;
   audit)

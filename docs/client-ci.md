@@ -6,7 +6,7 @@ lane and exits unsuccessfully if any lane fails. Run one lane to iterate faster.
 | Command | What it verifies |
 | --- | --- |
 | `./ci/client desktop` | CLI inventory, locked Slint build, app and client tests with optional FFmpeg and Worker integration tests when the local Worker fixture is present |
-| `./ci/client android` | Debug APK build and signature verification, ZIP integrity, manifest, dex and native libraries including the CLI for arm64-v8a and x86_64 |
+| `./ci/client android` | Debug APK build and signature verification, ZIP integrity, manifest, dex and native libraries including the bundled CLI for arm64-v8a and x86_64 |
 | `./ci/client audit` | RustSec checks for both the CLI and Slint lockfiles. Review warnings separately. |
 
 Use Rust 1.98.0 with rustup. Set `CARGO_BUILD_JOBS` to override the local default
@@ -53,21 +53,20 @@ This is a manual local process. It does not create a tag, dispatch CI, upload
 artifacts or publish a release. Use Python 3.11+, a JDK and the Android tools
 above. Keep scratch files on disk with `export TMPDIR="$HOME/.cache/tmp"`.
 
-For a new version, update the app and client Cargo versions, their lockfiles and
-Android manifest together. The CLI has its own version. Use a numeric
-`app-vMAJOR.MINOR.PATCH` tag. Android versionCode is
+For a new version, update the CLI, app and client Cargo versions, their lockfiles and
+Android manifest together. Use a single numeric `vMAJOR.MINOR.PATCH` tag. Android versionCode is
 `major * 1000000 + minor * 1000 + patch + 1` (major below 2100 and each other
 component below 1000). Run these from the checkout root, using the version
 currently under review.
 
 ```bash
-tag=app-v0.1.0
+tag=v0.9.0
 python3 apps/android/version.py "$tag"
 bash apps/android/build.sh --release "$tag"
 python3 apps/android/sign.py "$tag" --rehearse
 ```
 
-The build creates `apps/android/build/$tag/unsigned.apk` for ARM64 and x86-64.
+The build creates `apps/android/build/$tag/unsigned.apk` for ARM64 and x86-64, bundling the matching CLI engine without any model weights.
 Rehearsal signs a separate `rehearsal-only.apk` with a disposable identity
 and checks its signature, package ID, version, debug flag, alignment and
 archive contents. Install this only in a fresh disposable emulator. Each
@@ -94,7 +93,7 @@ working tree and verify the exact signed artifact on real hardware, including
 an upgrade from the prior same-key release. Resolve all failures and get
 Usher's release approval. The native updater expects the exact asset
 `3yiddish-app-android.apk` on a stable GitHub release tagged with the matching
-`app-v` version. It checks the uploaded size and SHA-256 from GitHub. Drafts,
+`vX.Y.Z` version. It checks the uploaded size and SHA-256 from GitHub. Drafts,
 prereleases and CLI tags do not enter this channel. Android users save the
 verified APK and open it in the system installer. Test that the downloaded
 checksum matches the locally signed copy. Never attach the debug, unsigned or
@@ -103,7 +102,7 @@ publish this asset.
 
 ### Private Android signing in GitHub Actions
 
-The signing workflow requires manual dispatch on an `app-vX.Y.Z` tag pointing
+The signing workflow requires manual dispatch on a `vX.Y.Z` tag pointing
 directly at an app version increase over its first parent. The version job,
 strict parity gate and owner review must pass. It never publishes a release.
 Review the exact tagged workflow and code before approving the environment.

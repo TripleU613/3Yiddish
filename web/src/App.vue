@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import Night from './Night.vue'
+import Legal from './Legal.vue'
 import { computed, ref, watch } from 'vue'
 import {
   parseBoard,
@@ -16,9 +17,11 @@ import {
 declare const __THREE__: string
 declare const __WORD__: string
 const logo = [__THREE__, __WORD__]
-const benchmark = location.pathname.replace(/\/$/, '') === '/benchmark'
+const route = location.pathname.replace(/\/$/, '')
+const legal = route === '/privacy' ? 'privacy' : route === '/terms' ? 'terms' : null
+const benchmark = route === '/benchmark'
 const heading = benchmark ? 'Model accuracy' : 'Community rankings'
-document.title = heading + ' · 3Yiddish'
+if (!legal) document.title = heading + ' · 3Yiddish'
 const periods = ['week', 'month', 'all'] as const
 const period = ref<Period>('all')
 const category = ref<Category>('points')
@@ -66,6 +69,7 @@ const retry = ref(0)
 watch(
   [period, retry],
   async ([window], _, cleanup) => {
+    if (legal) return
     const controller = new AbortController()
     cleanup(() => controller.abort())
     status.value = 'pending'
@@ -127,7 +131,9 @@ const bars = Array.from({ length: 37 }, (_, i) => {
 </script>
 
 <template>
-  <div class="board-sky" aria-hidden="true"><Night /></div>
+  <Legal v-if="legal" :page="legal" />
+  <template v-else>
+    <div class="board-sky" aria-hidden="true"><Night /></div>
   <header>
     <a class="brand" href="/" aria-label="3Yiddish" dir="ltr">
       <i
@@ -307,4 +313,5 @@ const bars = Array.from({ length: 37 }, (_, i) => {
       by overall points.
     </p>
   </main>
+  </template>
 </template>

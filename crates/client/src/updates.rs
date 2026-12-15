@@ -72,7 +72,7 @@ fn select(releases: &Value, name: &str) -> Result<Check> {
         }
         let Some(tag) = entry["tag_name"]
             .as_str()
-            .and_then(|v| v.strip_prefix("app-v"))
+            .and_then(|v| v.strip_prefix('v'))
         else {
             continue;
         };
@@ -160,7 +160,7 @@ impl Package {
     pub async fn download(&self, output: &mut std::fs::File, progress: impl Fn(u8)) -> Result<()> {
         let mut response = client()?
             .get(format!(
-                "https://github.com/{REPO}/releases/download/app-v{}/{}",
+                "https://github.com/{REPO}/releases/download/v{}/{}",
                 self.version, self.name
             ))
             .send()
@@ -195,10 +195,10 @@ mod tests {
     #[test]
     fn package_selection_and_integrity() {
         let name = asset("android", "aarch64").unwrap();
-        let mut entry = json!({"tag_name":"app-v9.10.0","draft":false,"prerelease":false,
+        let mut entry = json!({"tag_name":"v9.10.0","draft":false,"prerelease":false,
             "assets":[{"name":name,"state":"uploaded","size":3,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]});
         let mut older = entry.clone();
-        older["tag_name"] = json!("app-v9.9.0");
+        older["tag_name"] = json!("v9.9.0");
         let Check::Available(p) = select(&json!([older, entry]), &name).unwrap() else {
             panic!()
         };
@@ -212,7 +212,7 @@ mod tests {
         ));
         entry["assets"][0]["digest"] = Value::Null;
         assert!(select(&json!([entry]), &name).is_err());
-        for tag in ["v99.0.0", "app-v1.0.0-beta", "app-v2/3.0.0"] {
+        for tag in ["app-v99.0.0", "v1.0.0-beta", "v2/3.0.0", "1.0.0"] {
             entry["tag_name"] = json!(tag);
             assert!(matches!(
                 select(&json!([entry]), &name).unwrap(),

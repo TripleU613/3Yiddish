@@ -30,6 +30,26 @@ int frontier_transcribe(
     char         * err_buf,
     size_t         err_cap);
 
+int frontier_transcribe_ex(
+    frontier_ctx * ctx,
+    const float  * pcm_16khz,
+    int            n_samples,
+    int            task_mode,
+    float        * out_mean_lp,
+    char         * out_utf8,
+    size_t         out_cap,
+    char         * err_buf,
+    size_t         err_cap);
+
+int frontier_translate(
+    frontier_ctx * ctx,
+    const char   * direction,
+    const char   * text_utf8,
+    char         * out_utf8,
+    size_t         out_cap,
+    char         * err_buf,
+    size_t         err_cap);
+
 int frontier_inspect_gguf(
     const char * gguf_path,
     char       * out_json,
@@ -45,6 +65,22 @@ int frontier_quantize_gguf(
     int          n_threads,
     char       * err_buf,
     size_t       err_cap);
+
+int frontier_lex_selftest(
+    const char * ylx_path,
+    char       * err_buf,
+    size_t       err_cap);
+
+int frontier_bpe_selftest(
+    const char * const * tokens,
+    int                  n_tokens,
+    const char * const * merges,
+    int                  n_merges,
+    const char         * sample_utf8,
+    char               * out_utf8,
+    size_t               out_cap,
+    char               * err_buf,
+    size_t               err_cap);
 
 #ifdef __cplusplus
 }

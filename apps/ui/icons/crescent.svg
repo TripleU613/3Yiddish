@@ -1,4 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <path d="M33 5C-7 7 -2 67 39 58Q54 55 60 40C30 55 10 19 33 5Z"/>
-  <path d="M45 8Q46 17 53 18Q46 19 45 28Q44 19 37 18Q44 17 45 8Z"/>
+  <!-- Two circular arcs meet at the horns. The sky remains visible through the cutout. -->
+  <path d="M23 6 A27 27 0 1 0 58 41 A25 25 0 0 1 23 6Z"/>
+  <path d="M44 8 Q44.8 15.2 51 16 Q44.8 16.8 44 24 Q43.2 16.8 37 16 Q43.2 15.2 44 8Z"/>
+  <circle cx="55" cy="28" r="1.6" opacity=".72"/>
 </svg>

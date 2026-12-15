@@ -25,7 +25,7 @@ def check(tag):
     client = tomllib.loads((APPS.parent / "crates/client/Cargo.toml").read_text())
     manifest = ET.parse(APPS / "android/AndroidManifest.xml").getroot()
     if (
-        tag != "app-v" + version
+        tag != "v" + version
         or client["package"]["version"] != version
         or manifest.get(ANDROID + "versionName") != version
     ):

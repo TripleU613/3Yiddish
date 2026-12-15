@@ -448,6 +448,53 @@ pub fn pull(root: &Path, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<Str
     )
 }
 
+/// Download and activate a single gated Frontier GGUF using a short-lived signed HTTPS URL
+/// returned by `GET /api/v1/models/latest`. The signed URL is never included in error messages.
+pub fn pull_gated(
+    root: &Path,
+    version: &str,
+    filename: &str,
+    size: u64,
+    sha256: &str,
+    signed_url: &str,
+    progress: &mut dyn FnMut(&str, u64, u64),
+) -> Result<String> {
+    if !signed_url.starts_with("https://") {
+        bail!("Invalid model download URL");
+    }
+    if !safe_name(version) || !safe_name(filename) {
+        bail!("Invalid model metadata");
+    }
+    let manifest = Manifest {
+        version: version.to_owned(),
+        files: vec![File {
+            role: "transcribe".into(),
+            name: filename.to_owned(),
+            size,
+            sha256: sha256.to_ascii_lowercase(),
+            url: None,
+            platform: None,
+        }],
+        plain_text: true,
+        engine: Some("frontier".into()),
+        label: Some("Frontier v4".into()),
+        ..Default::default()
+    };
+    install(
+        root,
+        &[manifest],
+        None,
+        &mut |_file, part, progress| {
+            download(signed_url, part, size, progress).map_err(|_| {
+                anyhow::anyhow!(
+                    "Model download interrupted. Re-run `3yiddish model pull` to resume."
+                )
+            })
+        },
+        progress,
+    )
+}
+
 /// Gets one file of a model into the given place, reporting the bytes done.
 type Fetch<'a> = &'a mut dyn FnMut(&File, &Path, &mut dyn FnMut(u64)) -> Result<()>;
 

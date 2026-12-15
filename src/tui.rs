@@ -114,11 +114,12 @@ enum Update {
     Pair(Result<Value, String>, bool),
     /// The service answered a playground request.
     Play(playground::Answer),
+    Dictated(Result<String, String>),
     /// A live-mode rolling preview or finalized utterance transcript, with timing.
     LiveChunk {
         generation: u64,
         kind: live::LiveChunkKind,
-        result: Result<Value, String>,
+        result: Result<Value>,
         audio_ms: u64,
         took_ms: u64,
     },
@@ -307,6 +308,7 @@ enum Job {
         generation: u64,
         kind: live::LiveChunkKind,
         pcm: Vec<f32>,
+        host: Option<hub::LiveHost>,
     },
     /// The chat so far (sent by the user, text), ending in what the user just typed; or, with
     /// `audio`, in what that recording says once it is written down.
@@ -458,8 +460,7 @@ fn sync_live_bubble(state: &mut Screen) {
     live.log_index = Some(idx);
 }
 fn start_live(state: &mut Screen, demo: bool) {
-    if state.hub.hosted {
-        hub::choose(state, hub::Action::LivePrompt(false));
+    if !demo && !hub::microphone_ready(state) {
         return;
     }
     if !demo && !crate::audio::LIVE_CAPTURE {
@@ -476,6 +477,11 @@ fn start_live(state: &mut Screen, demo: bool) {
     }
     state.history.offset = 0;
     state.live_generation = state.live_generation.saturating_add(1);
+    state.live_host = if demo {
+        None
+    } else {
+        hub::LiveHost::selected(state)
+    };
     let recorder = (!demo).then(crate::audio::Recorder::start_now);
     state.levels.clear();
     state.rec_started = Some(std::time::Instant::now());
@@ -487,6 +493,27 @@ fn start_live(state: &mut Screen, demo: bool) {
     state.notice.clear();
 }
 fn stop_live(state: &mut Screen) {
+    if let Some(live) = &mut state.live
+        && let Some(mut recorder) = live.recorder.take()
+    {
+        match recorder.drain_pcm() {
+            Ok(samples) => live.push_pcm(&samples),
+            Err(e) => state.notice = e.to_string(),
+        }
+        // Flush the pause detector, then let the ordinary queue drain all finals.
+        live.push_pcm(&[0.; 9600]);
+        state.notice = "Finishing captions · Esc to stop waiting".into();
+        return;
+    }
+    archive_live(state);
+}
+fn archive_live(state: &mut Screen) {
+    if state.live_host.take().is_some() {
+        state.hub.refresh();
+    }
+    if state.notice.starts_with("Finishing captions") {
+        state.notice.clear();
+    }
     if let Some(session) = &mut state.live {
         session.finalize_on_stop();
     }
@@ -683,6 +710,7 @@ pub async fn run_interactive(
                     generation,
                     kind,
                     pcm,
+                    host,
                 } => {
                     let audio_ms = u64::try_from(pcm.len())
                         .unwrap_or(u64::MAX)
@@ -691,11 +719,12 @@ pub async fn run_interactive(
                     let started = std::time::Instant::now();
                     let result =
                         match tokio::task::spawn_blocking(move || crate::asr::wav(&pcm)).await {
-                            Ok(Ok(wav)) => transcribe_wav(&client, &base, wav, None)
-                                .await
-                                .map_err(|e| e.to_string()),
-                            Ok(Err(e)) => Err(e.to_string()),
-                            Err(e) => Err(format!("Cannot encode live chunk: {e}")),
+                            Ok(Ok(wav)) => match host {
+                                Some(h) => h.chunk(wav, kind).await,
+                                None => transcribe_wav(&client, &base, wav, None).await,
+                            },
+                            Ok(Err(e)) => Err(e),
+                            Err(e) => Err(anyhow::anyhow!("Cannot encode live chunk: {e}")),
                         };
                     let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if done_tx
@@ -953,8 +982,8 @@ fn terminal(
     if !demo && !cfg!(target_os = "android") {
         state.hub.local_api = Some(local_api);
         state.hub.init(Some(signal), !local);
-        if state.hub.hosted && state.chat {
-            switch_mode(&mut state)
+        if state.chat {
+            state.hub.start_local();
         }
     } else {
         let _ = signal.send(());
@@ -1034,9 +1063,8 @@ fn terminal(
         }
         let frame_start = std::time::Instant::now();
         dirty |= hub::poll(&mut state);
-        if state.chat && state.hub.hosted {
-            // Opening an existing chat session must never route chat text to Hosted.
-            state.hub.activate_local();
+        if state.chat {
+            state.hub.start_local();
         }
         if recording(&state) || live_active(&state) {
             mic_used = Some(std::time::Instant::now());
@@ -1071,6 +1099,7 @@ fn terminal(
         if let Some(error) = state.recording.as_mut().and_then(|r| r.failed()) {
             state.recording = None;
             state.recording_path = None;
+            state.dictating = false;
             state.play.recording = false;
             state.notice = error;
             state.notice_since = None;
@@ -1091,6 +1120,7 @@ fn terminal(
             let mut live_error = None;
             let mut demo_tick = false;
             let mut next_job = None;
+            let mut drained = false;
             if let Some(live) = &mut state.live {
                 if live.demo {
                     const DEMO_WORDS: [&str; 12] = [
@@ -1119,23 +1149,29 @@ fn terminal(
                         live_error = Some(err);
                     } else {
                         match recorder.drain_pcm() {
-                            Ok(pcm) => {
-                                live.push_pcm(&pcm);
-                                if let Some((chunk, kind)) = live.take_next_chunk() {
-                                    next_job = Some(Job::LiveChunk {
-                                        generation: live.generation,
-                                        kind,
-                                        pcm: chunk,
-                                    });
-                                }
-                            }
+                            Ok(pcm) => live.push_pcm(&pcm),
                             Err(err) => live_error = Some(err.to_string()),
                         }
                     }
                 }
+                if !live.demo && live_error.is_none() {
+                    if let Some((pcm, kind)) = live.take_next_chunk() {
+                        next_job = Some(Job::LiveChunk {
+                            generation: live.generation,
+                            kind,
+                            pcm,
+                            host: state.live_host.clone(),
+                        });
+                    } else {
+                        drained = live.recorder.is_none() && !live.in_flight;
+                    }
+                }
+            }
+            if drained {
+                archive_live(&mut state);
             }
             if let Some(err) = live_error {
-                stop_live(&mut state);
+                archive_live(&mut state);
                 state.notice = err;
                 state.notice_since = None;
             } else {
@@ -1895,10 +1931,11 @@ fn terminal(
             }
             KeyCode::F(11) => toggle_live(&mut state, demo),
             KeyCode::Esc if live_active(&state) => stop_live(&mut state),
-            KeyCode::Esc if typed && recording(&state) && !state.play.view => {
+            KeyCode::Esc if (typed || state.dictating) && recording(&state) && !state.play.view => {
                 state.demo_rec = None;
                 state.recording = None;
                 state.recording_path = None;
+                state.dictating = false;
                 state.notice = "Recording cancelled".into();
             }
             KeyCode::Esc if typed && state.voice_play.is_some() => {

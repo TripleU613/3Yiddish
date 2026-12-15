@@ -57,9 +57,10 @@ pub const TERMINAL_SHARING: &str = "What you transcribe here, your recordings an
     app wrote, is sent to 3Yiddish with technical facts: app and model version, operating \
     system, GPU or CPU, how long it took, and errors. No name or computer id goes with it. It \
     is kept privately and used to test, and maybe later to improve, Yiddish speech to text.";
-pub const MODEL: &str = "3Yiddish Frontier v3 — MameLoshn";
-const API: &str = "https://yiddish.tripleu.org/api";
+pub const MODEL: &str = "3Yiddish Frontier v4 — MameLoshn";
+const API: &str = "https://3yiddish.tripleu.org/api";
 pub const ZIP_LIMIT: u64 = 250 * 1024 * 1024;
+pub const LIVE_LIMIT: usize = 2 * 1024 * 1024;
 pub const LIMIT: u64 = 25 * 1024 * 1024;
 
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -194,7 +195,7 @@ impl std::fmt::Display for PaidIssue {
                 f,
                 "Hosted transcription and translation are unavailable. Try again later or choose a local service."
             ),
-            Self::Paused => f.write_str("Hosted processing is paused. Try again later or choose Local."),
+            Self::Paused => f.write_str("Hosted processing is paused. No credits were charged. Try again later or choose Local."),
             Self::Capacity => f.write_str("Hosted processing has reached its daily capacity. Try again after midnight UTC or choose Local."),
             Self::AudioLimit(minutes) => write!(f, "This recording would exceed your {minutes}-minute daily limit. Choose a shorter clip or use Local. The limit resets at midnight UTC."),
             Self::RateLimited => f.write_str("Too many hosted requests. Wait before trying again."),
@@ -323,13 +324,15 @@ async fn paid_result(r: Response, job: Option<&str>) -> Result<Value> {
                 bail!(PaidIssue::AudioLimit(minutes));
             }
             let issue = match message {
-                "Hosted inference is not ready yet. No credits charged." => {
+                "Hosted inference is not ready yet. No credits charged."
+                | "Live hosted engine is not ready yet. No credits charged." => {
                     PaidIssue::Offline { refunded: false }
                 }
                 "Hosted inference is not ready yet. Full credits refunded." => {
                     PaidIssue::Offline { refunded: true }
                 }
-                "Hosted inference is temporarily paused." => PaidIssue::Paused,
+                "Hosted inference is temporarily paused."
+                | "Live hosted engine is busy or paused. No credits charged." => PaidIssue::Paused,
                 "Daily hosted capacity reached. Try again tomorrow or run locally." => {
                     PaidIssue::Capacity
                 }
@@ -572,6 +575,162 @@ pub struct Clip {
     pub draft: String,
     pub audio: Vec<u8>,
 }
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Submission {
+    pub submission_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub scan_status: Option<String>,
+    #[serde(default)]
+    pub credits_awarded: i64,
+    #[serde(default)]
+    pub admin_note: Option<String>,
+    #[serde(default)]
+    pub dispute_note: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Notification {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub ref_id: Option<String>,
+    #[serde(default)]
+    pub read_at: Option<i64>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct NotificationInbox {
+    #[serde(default)]
+    pub unread_count: u64,
+    #[serde(default)]
+    pub notifications: Vec<Notification>,
+}
+
+/// Strictly flat, technical-only diagnostic event (never carries paths, audio, transcripts, or tokens).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DiagnosticEvent {
+    pub app_version: String,
+    pub platform: &'static str,
+    pub event: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+}
+
+impl DiagnosticEvent {
+    pub fn new(
+        platform: &'static str,
+        event: &'static str,
+        mode: Option<&'static str>,
+        elapsed_ms: Option<u64>,
+        status_code: Option<u16>,
+    ) -> Self {
+        Self {
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            platform,
+            event,
+            mode,
+            elapsed_ms,
+            status_code,
+        }
+    }
+}
+
+#[derive(Clone, serde::Deserialize)]
+pub struct GatedModel {
+    pub version: String,
+    pub model_id: String,
+    pub filename: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub download_url: String,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for GatedModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatedModel")
+            .field("version", &self.version)
+            .field("model_id", &self.model_id)
+            .field("filename", &self.filename)
+            .field("bytes", &self.bytes)
+            .field("download_url", &"<redacted>")
+            .finish()
+    }
+}
+
+pub fn format_submissions(items: &[Submission]) -> String {
+    if items.is_empty() {
+        return "No submissions yet.".into();
+    }
+    items
+        .iter()
+        .map(|s| {
+            let label = if !s.filename.is_empty() {
+                s.filename.as_str()
+            } else {
+                s.source_url.as_deref().unwrap_or(&s.submission_id)
+            };
+            let kind = if s.kind == "link" { "link" } else { "zip" };
+            let mut line = format!(
+                "{} · [{}] {} · {}",
+                s.submission_id,
+                kind,
+                s.status,
+                label
+            );
+            if s.credits_awarded > 0 {
+                line.push_str(&format!(" (+{} cr)", ledger::format_credits(s.credits_awarded)));
+            }
+            if let Some(note) = s.admin_note.as_deref().filter(|n| !n.trim().is_empty()) {
+                line.push_str(&format!("\n  Reviewer: {}", note.trim()));
+            }
+            if s.dispute_note.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+                line.push_str("\n  Dispute submitted");
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub fn format_notifications(inbox: &NotificationInbox) -> String {
+    if inbox.notifications.is_empty() {
+        return "No notifications yet.".into();
+    }
+    inbox
+        .notifications
+        .iter()
+        .map(|n| {
+            let dot = if n.read_at.is_none() { "● " } else { "  " };
+            if n.body.trim().is_empty() {
+                format!("{dot}{}  ({})", n.title, n.id)
+            } else {
+                format!("{dot}{}\n  {}\n  [{}]", n.title, n.body.trim(), n.id)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 pub struct Hosted {
     queued: Option<std::sync::mpsc::Sender<String>>,
     protected_machine: bool,
@@ -801,6 +960,105 @@ impl Hosted {
             submission_id: submission.to_owned(),
         })
     }
+    /// Submit a public https:// media URL for review (Worker never fetches the URL).
+    pub async fn submit_link(&self, url: &str, note: &str) -> Result<String> {
+        let url = url.trim();
+        ensure!(
+            url.starts_with("https://") && url.len() <= 2000,
+            "Enter a public https:// link."
+        );
+        check_archive_note(note)?;
+        let v = request(
+            self.post("contribute/link")
+                .timeout(Duration::from_secs(20))
+                .json(&json!({"url": url, "user_note": note.trim()})),
+        )
+        .await?;
+        let sub_id = v["submission_id"].as_str().unwrap_or("");
+        Ok(if sub_id.is_empty() {
+            "Submitted link for review.".into()
+        } else {
+            format!("Submitted link for review ({sub_id}).")
+        })
+    }
+    /// List your ZIP and link submissions along with reviewer notes and awards.
+    pub async fn submissions(&self) -> Result<Vec<Submission>> {
+        let v = request(
+            self.get("contribute/submissions")
+                .timeout(Duration::from_secs(15)),
+        )
+        .await?;
+        serde_json::from_value(v["submissions"].clone())
+            .context("Could not read submissions list.")
+    }
+    /// Submit a single appeal note on a rejected submission.
+    pub async fn dispute_submission(&self, submission_id: &str, note: &str) -> Result<String> {
+        let key = id(submission_id.trim())?;
+        let note = note.trim();
+        ensure!(
+            note.chars().count() >= 4,
+            "Enter a brief reason (at least 4 characters)."
+        );
+        check_archive_note(note)?;
+        let v = request(
+            self.post(&format!("contribute/submissions/{key}/dispute"))
+                .timeout(Duration::from_secs(15))
+                .json(&json!({"note": note})),
+        )
+        .await?;
+        Ok(field(&v, "status").unwrap_or("disputed").to_owned())
+    }
+    /// Read your self-hosted 3Yiddish notification inbox (no external forum key required).
+    pub async fn notifications(&self) -> Result<NotificationInbox> {
+        let v = request(self.get("notifications").timeout(Duration::from_secs(15))).await?;
+        serde_json::from_value(v).context("Could not read notifications.")
+    }
+    /// Mark one notification (or all when `None`) as read. Returns remaining unread count.
+    pub async fn mark_notifications_read(&self, notification_id: Option<&str>) -> Result<u64> {
+        let route = match notification_id {
+            Some(nid) => format!("notifications/{}/read", id(nid.trim())?),
+            None => "notifications/read-all".into(),
+        };
+        let v = request(self.post(&route).timeout(Duration::from_secs(15))).await?;
+        Ok(v["unread_count"].as_u64().unwrap_or(0))
+    }
+    /// Emit a strictly flat technical diagnostic event when the user opted in.
+    /// No-ops without network traffic on protected benchmark/playground machines.
+    pub async fn send_diagnostic(&self, event: &DiagnosticEvent) -> Result<()> {
+        if self.protected_machine {
+            return Ok(());
+        }
+        let resp = execute(
+            self.post("telemetry/diagnostics")
+                .timeout(Duration::from_secs(5))
+                .json(event),
+        )
+        .await?;
+        if resp.status() == StatusCode::FORBIDDEN || resp.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        ensure!(
+            resp.status().is_success(),
+            "Diagnostics rejected ({})",
+            resp.status()
+        );
+        Ok(())
+    }
+    /// Request a short-lived, IP-bound signed download link for the latest local model.
+    pub async fn latest_model(&self) -> Result<GatedModel> {
+        let v = request(self.get("models/latest").timeout(Duration::from_secs(20))).await?;
+        let model: GatedModel =
+            serde_json::from_value(v).context("Could not read model download metadata.")?;
+        ensure!(
+            model.download_url.starts_with("https://"),
+            "Invalid model download URL."
+        );
+        ensure!(
+            model.sha256.len() == 64 && model.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid model checksum."
+        );
+        Ok(model)
+    }
     /// Check an existing submission once. Never upload input or create a job here.
     pub async fn job(&self, job: &str) -> Result<Value> {
         let job = job_id(job)?;
@@ -837,6 +1095,50 @@ impl Hosted {
         )
         .await
     }
+    /// A billable final must never be replayed automatically after an ambiguous failure.
+    pub async fn live_chunk(
+        &self,
+        name: &str,
+        bytes: Vec<u8>,
+        speech_en: bool,
+        is_final: bool,
+        duration_ms: Option<u64>,
+    ) -> Result<Value> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= LIVE_LIMIT,
+            "Live audio must be nonempty and at most 2 MiB"
+        );
+        let mut form = multipart::Form::new()
+            .text("mode", if speech_en { "speech_en" } else { "stt" })
+            .text("final", is_final.to_string());
+        if let Some(ms) = duration_ms.or_else(|| wav::duration_ms(&bytes)) {
+            form = form.text("duration_ms", ms.to_string());
+        }
+        let form = form.part(
+            "file",
+            multipart::Part::bytes(bytes).file_name(name.to_owned()),
+        );
+        let r = execute(
+            self.post("live/chunk")
+                .timeout(Duration::from_secs(30))
+                .multipart(form),
+        )
+        .await
+        .map_err(|_| unconfirmed(None, "Connection interrupted."))?;
+        let value = match paid_result(r, None).await {
+            Ok(v) => v,
+            Err(e) if matches!(e.downcast_ref::<PaidIssue>(), Some(PaidIssue::SignIn)) => {
+                bail!(SessionExpired)
+            }
+            Err(e) => return Err(e),
+        };
+        ensure!(
+            value["status"] == "completed" && value["text"].is_string(),
+            "Incomplete hosted live transcript"
+        );
+        Ok(value)
+    }
+
     pub async fn transcribe(
         &self,
         name: &str,
@@ -872,6 +1174,25 @@ impl Hosted {
         )
         .await
     }
+}
+
+/// Longer dictation uses a single Private Note job instead of splitting speech mid-word.
+pub async fn dictate_audio(
+    host: Option<&Hosted>,
+    local: &LocalService,
+    bytes: Vec<u8>,
+) -> Result<String> {
+    let response = match host {
+        Some(h) if bytes.len() <= LIVE_LIMIT => {
+            h.live_chunk("dictation.wav", bytes, false, true, None)
+                .await?
+        }
+        Some(h) => h.transcribe("dictation.wav", bytes, false, true).await?,
+        None => local.audio("dictation.wav", bytes, None, false).await?,
+    };
+    let text = field(&response, "text")?.trim();
+    ensure!(!text.is_empty(), "No speech detected");
+    Ok(text.to_owned())
 }
 
 pub const ANDROID_CALLBACK: &str = "threeyiddish://auth/callback";
@@ -927,21 +1248,32 @@ pub mod desktop {
         code: String,
     }
 
+    fn save_entry(store: &keyring::Entry, token: &str) -> Result<()> {
+        store.set_password(token)?;
+        ensure!(
+            store.get_password()? == token,
+            "Could not verify saved login"
+        );
+        Ok(())
+    }
     impl BrowserReturn {
         pub async fn finish(self) -> Result<String> {
             let label = self.flow.platform;
             self.flow
                 .finish(&self.code, move |token| async move {
-                    tokio::task::spawn_blocking(move || {
-                        let store = entry(label)?;
-                        store.set_password(&token)?;
-                        ensure!(
-                            store.get_password()? == token,
-                            "Could not verify saved login"
-                        );
-                        Ok(())
-                    })
-                    .await?
+                    tokio::task::spawn_blocking(move || save_entry(&entry(label)?, &token)).await?
+                })
+                .await
+        }
+        #[cfg(test)]
+        pub(crate) async fn finish_into(
+            self,
+            store: std::sync::Arc<keyring::Entry>,
+        ) -> Result<String> {
+            self.flow
+                .finish(&self.code, move |token| {
+                    let store = store.clone();
+                    async move { save_entry(&store, &token) }
                 })
                 .await
         }
@@ -955,11 +1287,21 @@ pub mod desktop {
         open_login("cli", false).await
     }
     async fn open_login(label: &'static str, print_link: bool) -> Result<BrowserReturn> {
+        open_login_with(label, print_link, |url| {
+            webbrowser::open(url).map_err(anyhow::Error::from)
+        })
+        .await
+    }
+    pub(crate) async fn open_login_with(
+        label: &'static str,
+        print_link: bool,
+        launch_browser: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<BrowserReturn> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let callback = format!("http://{}/callback", listener.local_addr()?);
         let flow = Login::new(label)?;
         let url = flow.url(&callback);
-        if webbrowser::open(&url).is_err() {
+        if launch_browser(&url).is_err() {
             if print_link {
                 eprintln!("Open the JTech Forums login link in a browser on this device\n{url}");
             } else {

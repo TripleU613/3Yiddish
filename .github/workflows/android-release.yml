@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   version:
-    if: github.repository == 'TripleU613/3Yiddish' && github.ref_type == 'tag' && startsWith(github.ref_name, 'app-v') && github.actor == 'TripleU613'
+    if: github.repository == 'TripleU613/3Yiddish' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.actor == 'TripleU613'
     uses: ./.github/workflows/version.yml
     with:
       scope: android

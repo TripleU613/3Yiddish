@@ -20,6 +20,7 @@ pub(super) enum Action {
     Hosted,
     Local,
     Speech,
+    ConfirmSpeech,
     English,
     Yiddish,
     Private,
@@ -42,10 +43,18 @@ pub(super) enum Action {
     Correct,
     Archive,
     Note,
+    #[cfg(not(target_os = "android"))]
     Upload,
+    SubmitLink,
+    SendLink,
+    Submissions,
+    Dispute,
+    SendDispute,
+    Notifications,
+    ReadAllNotifications,
+    LocalModel,
     LocalChat,
-    LivePrompt(bool),
-    StartLive(bool),
+    Dictate,
     LocalEnglish,
     LocalYiddish,
     Doctor,
@@ -106,6 +115,7 @@ impl Drop for Hub {
 enum Reply {
     Audio(Vec<u8>),
     SignedOut,
+    #[cfg(not(target_os = "android"))]
     LocalLogout,
     UnknownBalance,
     Balance(String, i64),
@@ -113,6 +123,7 @@ enum Reply {
     Devices(Vec<client::devices::Device>),
     #[cfg(not(target_os = "android"))]
     LoginReturn(client::desktop::BrowserReturn),
+    #[cfg(not(target_os = "android"))]
     Archive(client::Archive),
     Clip(client::Clip),
     Message(String),
@@ -180,11 +191,7 @@ impl Hub {
             self.start_local()
         }
     }
-    pub fn activate_local(&mut self) {
-        self.hosted = false;
-        self.start_local();
-    }
-    fn start_local(&mut self) {
+    pub(super) fn start_local(&mut self) {
         if let Some(start) = self.local_start.take() {
             let _ = start.send(());
         }
@@ -220,8 +227,10 @@ impl Hub {
             page.body = self.summary();
             page.add("Refresh balance", Balance);
             page.add("Credit history", History);
+            page.add("Notifications", Notifications);
             page.add("Earn credits", Earn);
             page.add("Check hosted job", Job);
+            page.add("Local model", LocalModel);
             page.add("Devices", Devices);
             page.add("Hosted privacy", Privacy);
             page.add("Sign out", Logout);
@@ -236,7 +245,7 @@ impl Hub {
         let mut p = Panel::new(
             "Service and modes",
             if self.hosted {
-                "Hosted · Uses credits. Audio and text go to 3Yiddish."
+                "Hosted · Live streams microphone audio. Dictation uploads on stop. Both use credits. Chat runs locally."
             } else {
                 "Local · Uses your configured service. Live and chat run here."
             },
@@ -266,7 +275,16 @@ impl Hub {
     fn begin(&mut self, action: Action, input: String) {
         let cancel = matches!(
             action,
-            Login | History | Balance | Privacy | Devices | Job | Clip
+            Login
+                | History
+                | Balance
+                | Privacy
+                | Devices
+                | Job
+                | Clip
+                | Notifications
+                | Submissions
+                | LocalModel
         );
         let label = match action {
             Login => "Finish signing in with JTech Forums in your browser.",
@@ -287,6 +305,7 @@ impl Hub {
     }
     fn apply(&mut self, reply: Reply, visible: bool) -> Result<()> {
         match reply {
+            #[cfg(not(target_os = "android"))]
             Reply::LocalLogout => {
                 self.apply(Reply::SignedOut, false)?;
                 self.panel = Some(Panel::info(
@@ -345,6 +364,7 @@ impl Hub {
                     false,
                 );
             }
+            #[cfg(not(target_os = "android"))]
             Reply::Archive(file) => {
                 let detail = format!(
                     "{} · {} bytes\nAdd an optional note for the reviewer.",
@@ -435,22 +455,6 @@ impl Hub {
         }
         match action {
             Close => self.close(),
-            LivePrompt(reader) => {
-                let mut p = Panel::new(
-                    if reader {
-                        "Live Reader"
-                    } else {
-                        "Live Captions"
-                    },
-                    "Live uses the local service and does not spend credits. Choose a view to start the microphone.",
-                );
-                if !reader {
-                    p.add("Use local captions", StartLive(false));
-                }
-                p.add("Use local reader", StartLive(true));
-                p.add("Service and modes", Service);
-                self.panel = Some(p);
-            }
             Account => {
                 self.close();
                 if !self.hosted && self.account.is_none() {
@@ -468,7 +472,9 @@ impl Hub {
                 self.close();
             }
             Hosted | English | Speech | Yiddish | Local => {
-                self.hosted = action != Local;
+                if matches!(action, Hosted | Speech | Local) {
+                    self.hosted = action != Local;
+                }
                 self.speech = action == Speech;
                 self.to_yiddish = action == Yiddish;
                 if !self.hosted {
@@ -485,11 +491,66 @@ impl Hub {
             Earn => {
                 let mut p = Panel::new(
                     "Earn credits",
-                    "Correct a 30-second transcript or send a ZIP for review. Rewards depend on review.",
+                    "Correct a 30-second transcript, send a ZIP, or share a public media link for review. Rewards depend on review.",
                 );
                 p.add("Correct a clip", Clip);
                 p.add("Upload a ZIP", Archive);
+                p.add("Submit a link", SubmitLink);
+                p.add("My submissions", Submissions);
                 self.panel = Some(p)
+            }
+            SubmitLink => {
+                self.panel = Some(Panel::form(
+                    "Submit a link",
+                    "Enter a public https:// media URL (optional note after a space).",
+                    String::new(),
+                    "Send link",
+                    SendLink,
+                ));
+            }
+            SendLink => {
+                let trimmed = value.trim();
+                let (url, note) = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(u, n)| (u.to_owned(), n.trim().to_owned()))
+                    .unwrap_or_else(|| (trimmed.to_owned(), String::new()));
+                self.panel = Some(Panel::new("Earn credits", "Submitting link…"));
+                self.launch(
+                    async move {
+                        Ok(Reply::Message(
+                            connected().await?.submit_link(&url, &note).await?,
+                        ))
+                    },
+                    false,
+                );
+            }
+            Dispute => {
+                self.panel = Some(Panel::form(
+                    "Dispute submission",
+                    "Enter: <submission_id> <brief reason>",
+                    String::new(),
+                    "Send dispute",
+                    SendDispute,
+                ));
+            }
+            SendDispute => {
+                let trimmed = value.trim();
+                let (sub_id, note) = trimmed
+                    .split_once(char::is_whitespace)
+                    .context("Enter <submission_id> followed by your reason")?;
+                let sub_id = sub_id.to_owned();
+                let note = note.trim().to_owned();
+                self.panel = Some(Panel::new("Submissions", "Submitting dispute…"));
+                self.launch(
+                    async move {
+                        let st = connected()
+                            .await?
+                            .dispute_submission(&sub_id, &note)
+                            .await?;
+                        Ok(Reply::Message(format!("Dispute recorded ({st}).")))
+                    },
+                    false,
+                );
             }
             Job if !confirmed => {
                 self.panel = Some(
@@ -550,6 +611,7 @@ impl Hub {
                     true,
                 );
             }
+            #[cfg(not(target_os = "android"))]
             Upload => {
                 client::check_archive_note(&value)?;
                 let file = self.archive.take().context("Select the archive again")?;
@@ -584,7 +646,7 @@ pub(super) fn choose(s: &mut Screen, a: Action) {
     if !s.hub.enabled || s.busy || recording(s) || live_active(s) {
         return;
     }
-    if matches!(a, Local | LocalChat | StartLive(_))
+    if matches!(a, Local | LocalChat)
         && s.hub.hosted
         && s.hub.is_private()
         && s.attachment.is_some()
@@ -611,14 +673,35 @@ pub(super) fn choose(s: &mut Screen, a: Action) {
         submit(s, Some(index));
         return;
     }
-    if matches!(a, LocalChat | StartLive(_)) {
+    if a == Speech && !s.hub.hosted {
+        let mut panel = Panel::new(
+            "Use Hosted?",
+            "Speech to English uses credits. Live streams microphone audio to 3Yiddish.",
+        );
+        panel.add("Keep current mode", Close);
+        panel.add("Switch to Hosted", ConfirmSpeech);
+        s.hub.panel = Some(panel);
+        return;
+    }
+    let a = if a == ConfirmSpeech { Speech } else { a };
+    if a == LocalChat {
         s.hub.close();
-        s.hub.hosted = false;
         s.hub.start_local();
-        match a {
-            StartLive(reader) => s.pending_key = Some(KeyCode::F(if reader { 9 } else { 11 })),
-            LocalChat if !s.chat => switch_mode(s),
-            _ => {}
+        if !s.chat {
+            switch_mode(s);
+        }
+        return;
+    }
+    if a == Dictate {
+        s.hub.close();
+        if s.attachment.is_some() {
+            s.notice = "Remove the attachment before dictating.".into();
+        } else if microphone_ready(s) {
+            s.dictating = true;
+            s.recording_path = None;
+            s.recording = Some(crate::audio::Recorder::start_now());
+            s.rec_started = Some(std::time::Instant::now());
+            s.notice = "Dictating · F10 to finish · Esc to cancel".into();
         }
         return;
     }
@@ -766,7 +849,7 @@ impl Hub {
         page.add("Account", Account);
         page
     }
-    fn refresh(&mut self) {
+    pub(super) fn refresh(&mut self) {
         if let Some((_, credits)) = &mut self.account {
             *credits = None;
         }
@@ -775,6 +858,64 @@ impl Hub {
     pub fn is_private(&self) -> bool {
         self.private || self.locked
     }
+}
+
+pub(super) fn microphone_ready(s: &mut Screen) -> bool {
+    if s.hub.hosted && s.hub.account.is_none() {
+        choose(s, Account);
+        if let Some(panel) = &mut s.hub.panel {
+            panel.body =
+                "Sign in with JTech Forums to use Hosted speech. Live and dictation use credits."
+                    .into();
+        }
+        return false;
+    }
+    true
+}
+
+// This handle belongs to a single microphone session. Resolve the system keyring once,
+// off the draw loop, and never fall through to Local after a hosted error.
+#[derive(Clone, Default)]
+pub(super) struct LiveHost {
+    api: std::sync::Arc<tokio::sync::OnceCell<Api>>,
+    english: bool,
+}
+impl LiveHost {
+    pub(super) fn selected(s: &Screen) -> Option<Self> {
+        s.hub.hosted.then(|| Self {
+            english: s.hub.speech,
+            ..Self::default()
+        })
+    }
+    pub(super) async fn chunk(&self, wav: Vec<u8>, kind: live::LiveChunkKind) -> Result<Value> {
+        let h = self.api.get_or_try_init(connected).await?;
+        h.live_chunk(
+            "live.wav",
+            wav,
+            self.english,
+            matches!(kind, live::LiveChunkKind::Final { .. }),
+            None,
+        )
+        .await
+    }
+}
+
+pub(super) async fn dictate(
+    hosted: bool,
+    local: Option<client::LocalService>,
+    wav: Vec<u8>,
+) -> Result<String> {
+    let host = if hosted {
+        Some(connected().await?)
+    } else {
+        None
+    };
+    client::dictate_audio(
+        host.as_ref(),
+        &local.context("Speech service unavailable")?,
+        wav,
+    )
+    .await
 }
 
 pub(super) fn retry(s: &mut Screen, index: usize) {
@@ -1028,9 +1169,13 @@ pub(super) fn commands(s: &Screen) -> Vec<(&'static str, Action)> {
         commands.extend([
             ("Refresh balance", Balance),
             ("Credit history", History),
+            ("Notifications", Notifications),
             ("Earn credits", Earn),
             ("Correct a clip", Clip),
             ("Upload a ZIP", Archive),
+            ("Submit a link", SubmitLink),
+            ("My submissions", Submissions),
+            ("Local model", LocalModel),
             ("Hosted job", Job),
             ("Devices", Devices),
             ("Hosted privacy", Privacy),
@@ -1056,6 +1201,9 @@ pub(super) fn commands(s: &Screen) -> Vec<(&'static str, Action)> {
         ]);
     }
     commands.extend([("Local chat", LocalChat), ("Score transcripts", Score)]);
+    if s.attachment.is_none() {
+        commands.push(("Dictate into draft", Dictate));
+    }
     if !s.chat && s.attachment.is_none() {
         commands.push(("Batch transcription", Files));
     }

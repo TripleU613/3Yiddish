@@ -10,7 +10,7 @@ On desktop, `3yiddish tui` starts in **Hosted**. Open **Sign in** for JTech Foru
 - **Hosted job** checks an existing job by ID. Esc stops waiting for a single request. The server can still finish it and charge credits. Check job status or credit history before retrying. A hosted retry asks before uploading again.
 - **Batch transcription** takes one file path per line. Review the selection before starting. Stop ends a batch after the current file.
 - **Private Note** keeps the audio exchange out of saved session text and bulk text exports. Hosted audio still goes to the service. Original files and local recordings may remain on disk. **Hosted privacy** manages diagnostic and model-sharing consent separately from the local queue.
-- **Use local service** or `3yiddish tui --local` selects the companion. Use this for local chat, live captions, Live Reader, Knowledge and Read aloud. For an existing companion use `3yiddish tui --local --server http://127.0.0.1:8793`. Local requests do not use hosted credits. Android terminal builds use local mode. Use the Android app for JTech sign-in there.
+- **Use local service** or `3yiddish tui --local` selects the companion. Choose this for offline Live and draft dictation. Chat always runs locally and keeps your speech service selection. For an existing companion use `3yiddish tui --local --server http://127.0.0.1:8793`. Local requests do not use hosted credits. Android terminal builds use local mode. Use the Android app for JTech sign-in there.
 
 ## Shortcuts
 
@@ -34,6 +34,10 @@ Use the arrows to move through the draft, including mixed Yiddish and English. H
 Pause over an icon to see its name. Hover over a message to reveal actions directly below it. Move off the message and its actions to hide them. Click an untimed transcript word to correct it. For a timed word, press F2 first, then click. The word stays highlighted in the transcript. Type its replacement and press Enter or click Save. Press Esc or click Cancel to leave the word unchanged. Corrections use the accent color. With an empty draft, Ctrl+Z undoes the last saved correction in that tab during this session.
 
 ## Live Reader
+
+Live Captions and Live Reader follow Service and modes. Hosted streams previews and final phrases using JTech credits. Speech to English translates the audio. Choose Local for on-device recognition. On stop, wait for the last phrase or press Esc again to keep only available captions.
+
+Choose **Dictate into draft** in the command menu, then F10 to finish or Esc to cancel. Hosted sends audio on finish and uses credits. Dictation always inserts a transcript into the draft for review. Desktop system-wide dictation stays local.
 
 Hold the broadcast icon immediately left of the microphone for about 0.6 seconds or press F9. From Chat this opens Transcribe and keeps your chat draft. Each word enters from the right, grows in the center and shrinks toward the left before joining the transcript above. If a long passage arrives at once, the reader speeds up and shows the words in order. This can put the animation behind the speaker. The recognizer may revise a phrase as it hears more speech.
 

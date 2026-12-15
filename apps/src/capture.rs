@@ -5,6 +5,7 @@ use std::time::Instant;
 const RATE: u32 = 16000;
 pub(super) struct Capture {
     pub live: LiveSession,
+    pub hosted: Option<(std::sync::Arc<three_yiddish_client::Hosted>, bool)>,
     filter: Resampler,
     // Each capture owns its responses. Dropping it discards even a final
     // response that raced cancellation and was already queued.
@@ -41,6 +42,7 @@ impl Capture {
         live.push_pcm(&[0.; 3200]);
         Self {
             live,
+            hosted: None,
             filter: Resampler::new(rate),
             pending: None,
             request: None,

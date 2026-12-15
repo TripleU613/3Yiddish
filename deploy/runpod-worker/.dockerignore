@@ -1,0 +1,15 @@
+target/
+.git/
+training/
+apps/
+broker/
+docs/
+state/
+deploy/cloud-run-demo/
+**/*.gguf
+**/*.pt
+**/*.bin
+**/*.wav
+**/*.flac
+**/__pycache__/
+*.pyc

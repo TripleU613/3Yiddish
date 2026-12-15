@@ -107,7 +107,20 @@ pub(super) async fn request(
         Privacy | Diagnostics(_) | Sharing(_) | Delete => {
             let p = match action {
                 Delete => h.delete_telemetry().await?,
-                Diagnostics(v) => h.privacy(Some(Change::Diagnostics(v))).await?,
+                Diagnostics(v) => {
+                    let saved = h.privacy(Some(Change::Diagnostics(v))).await?;
+                    if saved.consent_diagnostics && v {
+                        let ev = client::DiagnosticEvent::new(
+                            "tui",
+                            "diagnostics_enabled",
+                            None,
+                            None,
+                            Some(200),
+                        );
+                        let _ = h.send_diagnostic(&ev).await;
+                    }
+                    saved
+                }
                 Sharing(v) => h.privacy(Some(Change::ModelSharing(v))).await?,
                 _ => h.privacy(None).await?,
             };
@@ -135,6 +148,45 @@ pub(super) async fn request(
         }
         Job => Ok(Reply::Job(h.job(&input).await?)),
         Clip => Ok(Reply::Clip(h.clip().await?)),
+        Notifications => {
+            let inbox = h.notifications().await?;
+            let title = if inbox.unread_count > 0 {
+                format!("Notifications · {} unread", inbox.unread_count)
+            } else {
+                "Notifications".into()
+            };
+            let mut p = Panel::info(&title, &client::format_notifications(&inbox));
+            if inbox.unread_count > 0 {
+                p.add("Mark all read", ReadAllNotifications);
+            }
+            p.add("Account", Account);
+            Ok(Reply::Page(p))
+        }
+        ReadAllNotifications => {
+            h.mark_notifications_read(None).await?;
+            Ok(Reply::Message("All notifications marked read.".into()))
+        }
+        Submissions => {
+            let items = h.submissions().await?;
+            let has_rejected = items
+                .iter()
+                .any(|s| s.status == "rejected" && s.dispute_note.is_none());
+            let mut p = Panel::info("My submissions", &client::format_submissions(&items));
+            if has_rejected {
+                p.add("Dispute a rejection", Dispute);
+            }
+            p.add("Earn credits", Earn);
+            Ok(Reply::Page(p))
+        }
+        LocalModel => {
+            let m = h.latest_model().await?;
+            let gib = m.bytes as f64 / 1_073_741_824.0;
+            let body = format!(
+                "{} ({})\nFile: {}\nSize: {:.2} GiB\n\nRun `3yiddish model pull` to download and verify with your signed-in account.",
+                m.version, m.model_id, m.filename, gib
+            );
+            Ok(Reply::Page(Panel::info("Local model", &body)))
+        }
         _ => bail!("This operation requires the desktop client"),
     }
 }

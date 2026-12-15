@@ -38,6 +38,26 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> c_int;
+    fn frontier_transcribe_ex(
+        ctx: *mut FrontierCtx,
+        pcm_16khz: *const c_float,
+        n_samples: c_int,
+        task_mode: c_int,
+        out_mean_lp: *mut c_float,
+        out_utf8: *mut c_char,
+        out_cap: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn frontier_translate(
+        ctx: *mut FrontierCtx,
+        direction: *const c_char,
+        text_utf8: *const c_char,
+        out_utf8: *mut c_char,
+        out_cap: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
     fn frontier_inspect_gguf(
         gguf_path: *const c_char,
         out_json: *mut c_char,
@@ -55,6 +75,29 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> c_int;
 }
+
+#[cfg(test)]
+unsafe extern "C" {
+    fn frontier_lex_selftest(
+        ylx_path: *const c_char,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn frontier_bpe_selftest(
+        tokens: *const *const c_char,
+        n_tokens: c_int,
+        merges: *const *const c_char,
+        n_merges: c_int,
+        sample_utf8: *const c_char,
+        out_utf8: *mut c_char,
+        out_cap: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+}
+
+/// Proportional pause-chunk word timing `(word, start_sec, end_sec, confidence)`.
+pub type TimedWord = (String, f64, f64, f64);
 
 struct Handle(NonNull<FrontierCtx>);
 
@@ -304,6 +347,45 @@ impl Engine {
         }
     }
 
+    fn run_on_ex(handle: &Handle, pcm: &[f32], task_mode: c_int) -> Result<(String, f32)> {
+        let n_samples = c_int::try_from(pcm.len()).context("Audio recording too long")?;
+        let mut out_buf = vec![0u8; 65_536];
+        let mut err_buf = [0u8; 1024];
+        let mut mean_lp: c_float = 0.0;
+        let rc = unsafe {
+            frontier_transcribe_ex(
+                handle.0.as_ptr(),
+                pcm.as_ptr(),
+                n_samples,
+                task_mode,
+                &mut mean_lp,
+                out_buf.as_mut_ptr().cast::<c_char>(),
+                out_buf.len(),
+                err_buf.as_mut_ptr().cast::<c_char>(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            let detail = c_err(&err_buf);
+            bail!(
+                "{}",
+                if detail.is_empty() {
+                    "Frontier transcription failed".to_owned()
+                } else {
+                    detail
+                }
+            );
+        }
+        let nul = out_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(out_buf.len());
+        Ok((
+            String::from_utf8_lossy(&out_buf[..nul]).trim().to_owned(),
+            mean_lp,
+        ))
+    }
+
     fn run_on(handle: &Handle, pcm: &[f32]) -> Result<String> {
         let n_samples = c_int::try_from(pcm.len()).context("Audio recording too long")?;
         let mut out_buf = vec![0u8; 65_536];
@@ -339,6 +421,142 @@ impl Engine {
 
     /// Transcribe 16 kHz mono float32 audio into UTF-8 Yiddish text, chunking audio >35s at pauses.
     pub fn transcribe(&self, pcm: &[f32]) -> Result<String> {
+        self.transcribe_progress(pcm, |_| {})
+    }
+
+    /// Transcribe with explicit `speech_en` mode toggle and pause-chunk-aligned proportional
+    /// word timings `(word, start_sec, end_sec, confidence)`.
+    pub fn transcribe_ex(&self, pcm: &[f32], speech_en: bool) -> Result<(String, Vec<TimedWord>)> {
+        let ranges = split_long_audio(pcm);
+        if ranges.is_empty() {
+            return Ok((String::new(), Vec::new()));
+        }
+        let task_mode: c_int = i32::from(speech_en);
+        let mut loaded = self
+            .loaded
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Frontier engine poisoned"))?;
+        let multi = ranges.len() > 1;
+        let mut parts = Vec::with_capacity(ranges.len());
+        let mut words = Vec::new();
+        for (start, end) in ranges {
+            let mut slice_start = start;
+            let mut slice = &pcm[start..end];
+            if multi {
+                if !crate::asr::loud_enough(slice) {
+                    continue;
+                }
+                let first_voice = slice.iter().position(|s| s.abs() >= 0.002).unwrap_or(0);
+                let last_voice = slice
+                    .iter()
+                    .rposition(|s| s.abs() >= 0.002)
+                    .unwrap_or(slice.len().saturating_sub(1));
+                let trim_lo = first_voice.saturating_sub(1_600);
+                let trim_hi = (last_voice + 1 + 1_600).min(slice.len());
+                slice_start = start + trim_lo;
+                slice = &slice[trim_lo..trim_hi];
+            }
+            let slice_end = slice_start + slice.len();
+            let (text, mean_lp) = match Self::run_on_ex(&loaded.handle, slice, task_mode) {
+                Err(e) if loaded.unproven_gpu => {
+                    let cpu = load_handle(&self.model, false)?;
+                    let res = Self::run_on_ex(&cpu, slice, task_mode)?;
+                    report_gpu_failure(&e);
+                    loaded.handle = cpu;
+                    loaded.unproven_gpu = false;
+                    self.gpu.store(false, Ordering::Relaxed);
+                    res
+                }
+                res => {
+                    loaded.unproven_gpu = false;
+                    res?
+                }
+            };
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let conf = if mean_lp.is_finite() {
+                    f64::from(mean_lp).exp().clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let timing_src = if speech_en {
+                    trimmed.split("\nEnglish:\n").next().unwrap_or(trimmed)
+                } else {
+                    trimmed
+                };
+                let t0 = slice_start as f64 / SAMPLE_RATE as f64;
+                let t1 = slice_end as f64 / SAMPLE_RATE as f64;
+                words.extend(distribute_chunk_words(timing_src, t0, t1, conf));
+                parts.push(trimmed.to_owned());
+            }
+        }
+        Ok((parts.join(" "), words))
+    }
+
+    /// Translate UTF-8 text (`"yi-en"` or `"en-yi"`) using the loaded Frontier v3 GGUF LLM.
+    pub fn translate(&self, direction: &str, text: &str) -> Result<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let c_dir = CString::new(direction).context("direction contains NUL")?;
+        let c_txt = CString::new(trimmed).context("text contains NUL")?;
+        let mut loaded = self
+            .loaded
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Frontier engine poisoned"))?;
+        let run_tr = |handle: &Handle| -> Result<String> {
+            let mut out_buf = vec![0u8; 65_536];
+            let mut err_buf = [0u8; 1024];
+            let rc = unsafe {
+                frontier_translate(
+                    handle.0.as_ptr(),
+                    c_dir.as_ptr(),
+                    c_txt.as_ptr(),
+                    out_buf.as_mut_ptr().cast::<c_char>(),
+                    out_buf.len(),
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                let detail = c_err(&err_buf);
+                bail!(
+                    "{}",
+                    if detail.is_empty() {
+                        "Frontier translation failed".to_owned()
+                    } else {
+                        detail
+                    }
+                );
+            }
+            let nul = out_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(out_buf.len());
+            Ok(String::from_utf8_lossy(&out_buf[..nul]).trim().to_owned())
+        };
+        match run_tr(&loaded.handle) {
+            Err(e) if loaded.unproven_gpu => {
+                let cpu = load_handle(&self.model, false)?;
+                let out = run_tr(&cpu)?;
+                report_gpu_failure(&e);
+                loaded.handle = cpu;
+                loaded.unproven_gpu = false;
+                self.gpu.store(false, Ordering::Relaxed);
+                Ok(out)
+            }
+            res => {
+                loaded.unproven_gpu = false;
+                res
+            }
+        }
+    }
+    pub(crate) fn transcribe_progress(
+        &self,
+        pcm: &[f32],
+        preview: impl Fn(&str),
+    ) -> Result<String> {
         let ranges = split_long_audio(pcm);
         if ranges.is_empty() {
             return Ok(String::new());
@@ -382,10 +600,39 @@ impl Engine {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 parts.push(trimmed.to_owned());
+                if multi {
+                    preview(&parts.join(" "));
+                }
             }
         }
         Ok(parts.join(" "))
     }
+}
+
+fn distribute_chunk_words(
+    text: &str,
+    start_s: f64,
+    end_s: f64,
+    conf: f64,
+) -> Vec<(String, f64, f64, f64)> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    if toks.is_empty() || end_s <= start_s {
+        return Vec::new();
+    }
+    let weights: Vec<usize> = toks.iter().map(|w| w.chars().count().max(1)).collect();
+    let total_w: usize = weights.iter().sum();
+    let dur = end_s - start_s;
+    let round3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let conf_r = round3(conf.clamp(0.0, 1.0));
+    let mut cur = start_s;
+    let mut out = Vec::with_capacity(toks.len());
+    for (w, wt) in toks.into_iter().zip(weights) {
+        let span = dur * (wt as f64 / total_w as f64);
+        let next = (cur + span).min(end_s);
+        out.push((w.to_owned(), round3(cur), round3(next), conf_r));
+        cur = next;
+    }
+    out
 }
 
 // Keep unit tests focused on error handling.
@@ -451,5 +698,142 @@ mod tests {
 
         let err = quantize(missing, Path::new("/tmp/out.gguf"), "bad_preset", None).unwrap_err();
         assert!(err.to_string().contains("Unknown preset"));
+    }
+
+    #[test]
+    fn lexicon_3ylx_llama3_bpe_and_lk_bigram_selftest() {
+        let path = std::env::temp_dir().join(format!("3y-lex-{}.3ylx", uuid::Uuid::new_v4()));
+        // Build tiny sorted 3YLX v1 binary:
+        // 0: "איך" (cls=1 YIDDISH)
+        // 1: "באשטעל" (cls=1 YIDDISH — tests prefix+suffix stem: געבאשטעלט)
+        // 2: "הש\"ס" (cls=2 LK_ARAMAIC)
+        // 3: "סיום" (cls=2 LK_ARAMAIC), bigram (3 -> 2, bonus=3.5)
+        let words: &[(&str, u8, f32)] = &[
+            ("איך", 1, 9.0),
+            ("באשטעל", 1, 5.0),
+            ("הש\"ס", 2, 7.0),
+            ("סיום", 2, 7.5),
+        ];
+        let mut sorted: Vec<(&[u8], u8, f32)> = words
+            .iter()
+            .map(|(s, c, l)| (s.as_bytes(), *c, *l))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+
+        let id_of = |w: &str| -> u32 {
+            u32::try_from(sorted.iter().position(|x| x.0 == w.as_bytes()).unwrap()).unwrap()
+        };
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"3YLX");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&u32::try_from(sorted.len()).unwrap().to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // 1 LK bigram
+        for (wb, cls, lf) in &sorted {
+            buf.push(*cls);
+            buf.extend_from_slice(&lf.to_le_bytes());
+            buf.extend_from_slice(&u16::try_from(wb.len()).unwrap().to_le_bytes());
+            buf.extend_from_slice(wb);
+        }
+        buf.extend_from_slice(&id_of("סיום").to_le_bytes());
+        buf.extend_from_slice(&id_of("הש\"ס").to_le_bytes());
+        buf.extend_from_slice(&3.5f32.to_le_bytes());
+        std::fs::write(&path, &buf).unwrap();
+
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let mut err_buf = [0u8; 512];
+        let rc = unsafe {
+            frontier_lex_selftest(c_path.as_ptr(), err_buf.as_mut_ptr().cast(), err_buf.len())
+        };
+        std::fs::remove_file(&path).ok();
+        assert_eq!(rc, 0, "selftest failed: {}", c_err(&err_buf));
+    }
+
+    #[test]
+    fn bpe_encode_decode_roundtrip_selftest() {
+        fn gpt2_b2u(bytes: &[u8]) -> String {
+            let mut bs: Vec<u16> = (33..=126).chain(161..=172).chain(174..=255).collect();
+            let mut cs = bs.clone();
+            let mut extra = 0u16;
+            for b in 0..=255u16 {
+                if !bs.contains(&b) {
+                    bs.push(b);
+                    cs.push(256 + extra);
+                    extra += 1;
+                }
+            }
+            let mut out = String::new();
+            for &b in bytes {
+                let idx = bs.iter().position(|&x| x == u16::from(b)).unwrap();
+                out.push(char::from_u32(u32::from(cs[idx])).unwrap());
+            }
+            out
+        }
+
+        let mut tok_strings: Vec<String> = (0u8..=255u8).map(|b| gpt2_b2u(&[b])).collect();
+        let hell = gpt2_b2u(b"Hell");
+        let hello = gpt2_b2u(b"Hello");
+        let shalom = gpt2_b2u("שלום".as_bytes());
+        let world = gpt2_b2u(b" world");
+        tok_strings.push(hell.clone());
+        tok_strings.push(hello);
+        tok_strings.push(shalom.clone());
+        tok_strings.push(world);
+
+        let merge_strings = [
+            format!("{} {}", gpt2_b2u(b"He"), gpt2_b2u(b"ll")),
+            format!("{hell} {}", gpt2_b2u(b"o")),
+            format!(
+                "{} {}",
+                gpt2_b2u("של".as_bytes()),
+                gpt2_b2u("ום".as_bytes())
+            ),
+            format!("{} {}", gpt2_b2u(b" w"), gpt2_b2u(b"orld")),
+        ];
+
+        let c_toks: Vec<CString> = tok_strings
+            .iter()
+            .map(|s| CString::new(s.as_str()).unwrap())
+            .collect();
+        let tok_ptrs: Vec<*const c_char> = c_toks.iter().map(|c| c.as_ptr()).collect();
+        let c_merges: Vec<CString> = merge_strings
+            .iter()
+            .map(|s| CString::new(s.as_str()).unwrap())
+            .collect();
+        let merge_ptrs: Vec<*const c_char> = c_merges.iter().map(|c| c.as_ptr()).collect();
+
+        let sample = "שלום עליכם! Hello, world! I'm testing 1234.";
+        let c_sample = CString::new(sample).unwrap();
+        let mut out_buf = [0u8; 512];
+        let mut err_buf = [0u8; 512];
+        let rc = unsafe {
+            frontier_bpe_selftest(
+                tok_ptrs.as_ptr(),
+                c_int::try_from(tok_ptrs.len()).unwrap(),
+                merge_ptrs.as_ptr(),
+                c_int::try_from(merge_ptrs.len()).unwrap(),
+                c_sample.as_ptr(),
+                out_buf.as_mut_ptr().cast(),
+                out_buf.len(),
+                err_buf.as_mut_ptr().cast(),
+                err_buf.len(),
+            )
+        };
+        assert_eq!(rc, 0, "bpe selftest failed: {}", c_err(&err_buf));
+        assert_eq!(c_err(&out_buf), sample);
+    }
+
+    #[test]
+    fn proportional_word_timings_handle_empty_and_spans() {
+        assert!(distribute_chunk_words("", 0.0, 5.0, 0.99).is_empty());
+        assert!(distribute_chunk_words("שלום", 2.0, 2.0, 0.99).is_empty());
+        let w = distribute_chunk_words("אידיש וועלט", 1.0, 4.0, 0.9876);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].0, "אידיש");
+        assert_eq!(w[1].0, "וועלט");
+        assert!((w[0].1 - 1.0).abs() < 1e-6);
+        assert!(w[0].2 > w[0].1 && (w[0].2 - w[1].1).abs() < 1e-6);
+        assert!((w[1].2 - 4.0).abs() < 1e-6);
+        assert!((w[0].3 - 0.988).abs() < 1e-6);
     }
 }

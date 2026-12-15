@@ -1,123 +1,118 @@
-<p align="center"><img src="assets/readme/logo.png" alt="3Yiddish" width="344"></p>
+<div align="center">
 
-<h3 align="center">Speak Yiddish. Get it in writing.</h3>
+<img src="assets/readme/logo.png" alt="3Yiddish" width="320" />
 
-<p align="center">
-  <a href="#get-started">Get started</a> ·
-  <a href="#use-it">Shortcuts</a> ·
-  <a href="BENCHMARK.md">Benchmarks</a> ·
-  <a href="docs/client-parity.md">Client support</a>
+<h3>Speak Yiddish. Get it in writing.</h3>
+
+<p>
+  Speech-to-text, live captions, speech-to-English, and Yiddish&ndash;English translation<br />
+  for Linux, macOS, Windows, Android, and the terminal.
 </p>
 
-Record a conversation, transcribe a shiur, or follow along with live captions.
-Tap a word to replay it when timing is available. Correct the text and export
-a transcript or subtitles.
-
-<p align="center">
-  <img src="assets/readme/desktop.png" width="840" alt="3Yiddish desktop with two voice notes and their Yiddish transcripts"><br>
-  <sub>Desktop app · Sample conversation with synthetic audio</sub>
+<p>
+  <a href="https://3yiddish.tripleu.org">Website</a> &middot;
+  <a href="#get-started">Get started</a> &middot;
+  <a href="#shortcuts">Shortcuts</a> &middot;
+  <a href="BENCHMARK.md">Benchmarks</a> &middot;
+  <a href="LICENSE">License</a>
 </p>
+
+<br />
+
+<img src="assets/readme/desktop.png" width="840" alt="3Yiddish desktop app showing Yiddish voice notes, waveforms, and transcripts" />
+<br />
+<sub>Desktop app &middot; Synthetic sample audio</sub>
+
+</div>
+
+<br />
+
+## Features
+
+| | |
+| --- | --- |
+| **Transcribe** | Record a voice note or open WAV, MP3, FLAC, OGG/Opus, WebM, or M4A files, including batches. |
+| **Live captions &amp; Live Reader** | Follow speech in real time with rolling captions or large, scrollable reader text in Yiddish or English. |
+| **Translate** | Turn spoken Yiddish into English, or translate written Yiddish and English in either direction. |
+| **Replay, edit &amp; export** | Tap a timed word to jump straight to it, fix words inline, trim silence, and export to TXT, Markdown, SRT, WebVTT, or JSON. |
+| **Dictate anywhere** | Hold a hotkey to speak Yiddish directly into any desktop app. |
+| **Hosted or on-device** | Run in the cloud with no GPU required, or download a local model inside the app for offline use. You choose the mode; the app never switches on its own. |
+
+<div align="center">
+  <br />
+  <img src="assets/readme/recording.png" width="680" alt="Recording and waveform review in 3Yiddish" />
+  <br />
+  <sub>Record, trim silence, and review before sending</sub>
+</div>
+
+<br />
 
 ## Get started
 
-| Choose | What you need |
-| --- | --- |
-| **Hosted** | Sign in with JTech Forums and use credits. Availability depends on the hosted service. |
-| **On-device** | A configured local engine and compatible model. Live Captions and Live Reader run locally. |
-
 ### Desktop and Android
 
-The native app is in private testing. For a desktop development build, follow
-[the source setup](docs/client-ci.md), then build the app and matching CLI together.
+Download the app from **[3yiddish.tripleu.org](https://3yiddish.tripleu.org)** or **[GitHub Releases](https://github.com/TripleU613/3Yiddish/releases)**.
 
-```sh
-python3 apps/build_desktop.py
-```
+Android ships as a single APK. Optional offline models are downloaded inside the app.
 
-The script prints the output location. Keep the companion beside the app.
-For Android development, see the [APK build and device checks](docs/client-parity.md#build-locally).
-Public AppImage, MSI, PKG and APK links appear on the site only for approved packages.
-Frontier v3 — MameLoshn weights are private.
+To build from source, see [docs/client-ci.md](docs/client-ci.md).
 
-### Terminal
+### Terminal (CLI &amp; TUI)
 
-These commands install the **standalone CLI** from the latest accessible CLI release.
-If the repository or assets are private, use the source build above.
-
-**Linux, macOS or Termux**
+**Linux, macOS, or Termux**
 
 ```sh
 curl -fsSL https://github.com/TripleU613/3Yiddish/releases/latest/download/install.sh | sh
 ```
 
-**Windows PowerShell**
+**Windows (PowerShell)**
 
 ```powershell
 irm https://github.com/TripleU613/3Yiddish/releases/latest/download/install.ps1 | iex
 ```
 
-[Inspect the shell installer](install/install.sh) · [Inspect the PowerShell installer](install/install.ps1)
-
-## Use it
+<sub><a href="install/install.sh">Inspect install.sh</a> &middot; <a href="install/install.ps1">Inspect install.ps1</a></sub>
 
 ```sh
-3yiddish
+3yiddish                                           # Open the interactive terminal app
+3yiddish login                                     # Sign in to your hosted account
+3yiddish transcribe --hosted shiur.mp3             # Transcribe a file (omit --hosted for local)
+3yiddish transcribe --hosted --speech-en note.wav  # Spoken Yiddish to English
+3yiddish translate --hosted yi-en "א גוטן"         # Translate text
+3yiddish export transcript.json --format srt -o out.srt
+3yiddish dictate                                   # Push-to-talk dictation (default: F9)
+3yiddish update                                    # Update the CLI
 ```
 
-Click the mic, say something, then click stop. You can also hold **Space** and release it to review the take. Press **Space** to listen, **T** to trim silence at the edges, **F10** to record again, **Esc** to discard, or **Enter** to send. **F11** toggles continuous live transcription.
+<br />
 
-![Recording: the bar is your voice](assets/readme/recording.png)
+## Shortcuts
 
-To transcribe an existing recording, click **+**, press **Ctrl+O**, drop the file in, or paste its path. Check the filename and press **Enter** to send. Removing an attachment leaves the original file alone.
+Press `Ctrl+K` or `/` in an empty composer to search any command, mode, or setting.
 
-Press **Ctrl+K** or **/** in an empty composer for commands or **Ctrl+F** to search saved sessions. [See the keyboard, correction, playback and export guide](docs/TUI.md).
+| Action | Shortcut | Action | Shortcut |
+| --- | :---: | --- | :---: |
+| Record / stop | `F10` | Command palette | `Ctrl+K` or `/` |
+| Live captions | `F11` / `Ctrl+L` | Search sessions | `Ctrl+F` |
+| Live Reader | `F9` | Attach audio or JSON | `Ctrl+O` / `Ctrl+V` |
+| Play / pause take | `Space` | Edit word inline | `F2` |
+| Trim silence | `T` | Export | `Ctrl+E` |
+| Send / new line | `Enter` / `Shift+Enter` | Stop / discard | `Esc` |
 
-### From a shell
+See [docs/TUI.md](docs/TUI.md) for the full terminal guide and [docs/client-parity.md](docs/client-parity.md) for platform support.
 
-```sh
-3yiddish login
-3yiddish credits
-3yiddish transcribe --hosted shiur.mp3
-```
-
-The last command sends audio for paid processing. With a local model configured,
-use `3yiddish transcribe shiur.mp3` instead.
-
-Need to inspect, swap, or quantize local models? Use `3yiddish model list`, `3yiddish model use`,
-`3yiddish model install`, and `3yiddish model quantize`.
-
-**Type Yiddish anywhere (push-to-talk).** Run `3yiddish dictate`, then hold **F9** in any app
-(email, WhatsApp, Word, a forum), speak, and let go: the Yiddish is typed right where your cursor
-is. Pick another key with `3yiddish dictate --key CapsLock`. On Linux, add a keyboard shortcut in
-your desktop settings; `3yiddish dictate` prints the exact line to paste.
-
-**Local chat** uses a configured chat model. Choose Local chat in the mode menu.
-For a local transcription API, run `3yiddish serve` and use
-`http://127.0.0.1:8793/v1/audio/transcriptions`.
-
-## Updates
-
-- **App** — Open **Settings → App updates**. Check manually or enable background
-  downloads. Review the verified package before installing.
-- **Terminal** — Run `3yiddish update` for the CLI or `3yiddish update --app`
-  to check the full app package. [See the update flow](docs/client-parity.md#native-app-updates).
-- **Local models** — Use `3yiddish model rollback` to restore a previous model.
-
-## Contribute
-
-Choose **Contribute** to correct a short benchmark clip or submit a ZIP for
-review. A submission is pending until reviewed. Check credit history for rewards.
+<br />
 
 ## Privacy
 
-Hosted transcription sends your input to the hosted service. Use on-device processing
-to keep inference local. Review diagnostics and model sharing separately in Hosted privacy.
-Private Note controls retention and sharing. It does not turn a hosted request into local inference.
+- Hosted recordings are deleted after processing.
+- Enable **Private Note** (or `--private-note`) to avoid saving or sharing a transcript.
+- Diagnostics and sharing are separate, off by default, and can be cleared anytime in **Hosted privacy**. On-device mode keeps audio on your machine.
 
-- Sessions, drafts and audio references are saved locally in `state/sessions/`. Live recording files and exports are separate. [See local storage details](docs/TUI.md#local-storage).
+Read the [Privacy Policy](https://3yiddish.tripleu.org/privacy) and [Terms of Use](https://3yiddish.tripleu.org/terms).
 
-## License and development
+<br />
 
-First-party code uses [PolyForm Noncommercial 1.0.0](LICENSE). Contact Usher before commercial use. Models, datasets and separately licensed components have their own terms. See [NOTICE](NOTICE).
+## License
 
-[License](LICENSE) · [Third-party notices](NOTICE) · [Contributing](CONTRIBUTING.md) · [Website](web/README.md)
+First-party code is licensed under [PolyForm Noncommercial 1.0.0](LICENSE). Contact us before commercial use. Third-party notices and separate model/library terms are listed in [NOTICE](NOTICE).

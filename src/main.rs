@@ -106,10 +106,19 @@ enum Command {
         #[arg(long)]
         history: bool,
     },
-    /// Earn credits with a clip correction or a ZIP for review.
+    /// Earn credits with a clip correction, a ZIP archive, or a public media link.
     Contribute {
         #[command(subcommand)]
         action: hosted::Contribution,
+    },
+    /// Read or clear your self-hosted 3Yiddish notifications.
+    Notifications {
+        /// Mark a single notification ID as read.
+        #[arg(long)]
+        read: Option<String>,
+        /// Mark all notifications as read.
+        #[arg(long, conflicts_with = "read")]
+        read_all: bool,
     },
     /// Run the HTTP service. Never starts or rents a model automatically.
     Serve {
@@ -162,6 +171,9 @@ enum Command {
         /// Return English from a hosted recording.
         #[arg(long, requires = "hosted")]
         speech_en: bool,
+        /// Submit each short clip as one paid Hosted Live final (maximum 2 MiB).
+        #[arg(long, requires = "hosted", conflicts_with = "private_note")]
+        live_chunk: bool,
         /// Exclude these recordings from hosted model sharing and transcript storage.
         #[arg(long, requires = "hosted")]
         private_note: bool,
@@ -278,6 +290,14 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Persistent stdio JSON-lines inference worker for serverless hosting.
+    #[command(hide = true)]
+    WorkerStdio {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "gpu")]
+        compute: String,
+    },
 }
 async fn response(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
@@ -337,6 +357,11 @@ async fn main() -> Result<()> {
         }
         _ => None,
     };
+    if let Command::WorkerStdio { model, compute } = &cli.command {
+        let model = model.clone();
+        let compute = compute.clone();
+        return tokio::task::spawn_blocking(move || run_worker_stdio(&model, &compute)).await?;
+    }
     if hosted::dispatch(&cli.command).await? {
         return Ok(());
     }
@@ -694,9 +719,10 @@ async fn main() -> Result<()> {
     if let Command::Model { action } = &cli.command {
         match action {
             ModelAction::Pull => {
+                let gated = hosted::try_gated_model().await?;
                 let (mut last, mut file) = (0u64, String::new());
                 let version = tokio::task::spawn_blocking(move || {
-                    three_yiddish::model::pull(&models, &mut |name, done, total| {
+                    let mut on_progress = |name: &str, done: u64, total: u64| {
                         let pct = done * 100 / total.max(1);
                         // Each file gets its own line (the next one's name may be shorter).
                         if file != name {
@@ -710,7 +736,20 @@ async fn main() -> Result<()> {
                             last = pct;
                             eprint!("\r{name}: {pct}%   ");
                         }
-                    })
+                    };
+                    if let Some(m) = gated {
+                        three_yiddish::model::pull_gated(
+                            &models,
+                            &m.version,
+                            &m.filename,
+                            m.bytes,
+                            &m.sha256,
+                            &m.download_url,
+                            &mut on_progress,
+                        )
+                    } else {
+                        three_yiddish::model::pull(&models, &mut on_progress)
+                    }
                 })
                 .await?
                 .map_err(|error| {
@@ -1057,6 +1096,7 @@ async fn main() -> Result<()> {
         | Command::Job { .. }
         | Command::Credits { .. }
         | Command::Contribute { .. }
+        | Command::Notifications { .. }
         | Command::Serve { .. }
         | Command::Export { .. }
         | Command::Eval { .. }
@@ -1067,6 +1107,7 @@ async fn main() -> Result<()> {
         | Command::Score { .. }
         | Command::Playground { .. }
         | Command::Share { .. }
+        | Command::WorkerStdio { .. }
         | Command::Bench { .. } => unreachable!(),
         Command::Tui { local, .. } => {
             // Hosted sessions never need to load a local model or start a listener.
@@ -1287,5 +1328,113 @@ async fn serve(config: Config, announce: bool) -> Result<()> {
     // A paired phone's page goes off Tailscale with the service; its link is kept.
     phone.shutdown().await;
     three_yiddish::chat::stop();
+    Ok(())
+}
+
+fn handle_worker_line(engine: &three_yiddish::frontier::Engine, raw_line: &str) -> Value {
+    let req: Value = match serde_json::from_str(raw_line) {
+        Ok(v) => v,
+        Err(e) => return json!({"ok": false, "error": format!("Invalid JSON request: {e}")}),
+    };
+    let mode = req.get("mode").and_then(Value::as_str).unwrap_or("");
+    let started = std::time::Instant::now();
+    match mode {
+        "health" => {
+            json!({"ok": true, "ready": true, "engine": engine.compute().name()})
+        }
+        "translate" => {
+            let Some(direction) = req.get("direction").and_then(Value::as_str) else {
+                return json!({"ok": false, "error": "Missing direction (yi-en or en-yi)"});
+            };
+            if !matches!(direction, "yi-en" | "en-yi") {
+                return json!({"ok": false, "error": "direction must be yi-en or en-yi"});
+            }
+            let text = req.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if text.is_empty() {
+                return json!({"ok": false, "error": "Missing non-empty text"});
+            }
+            match engine.translate(direction, text) {
+                Ok(out) => {
+                    let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    json!({"ok": true, "text": out, "took_ms": took_ms})
+                }
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "stt" | "speech_en" => {
+            let Some(audio_path) = req.get("audio_path").and_then(Value::as_str) else {
+                return json!({"ok": false, "error": "Missing audio_path"});
+            };
+            let bytes = match std::fs::read(audio_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    return json!({"ok": false, "error": format!("Cannot read audio_path: {e}")});
+                }
+            };
+            let pcm = match three_yiddish::asr::decode(bytes) {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "error": format!("Cannot decode audio: {e}")}),
+            };
+            let audio_ms = u64::try_from(pcm.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(1000)
+                / 16_000;
+            let speech_en = mode == "speech_en";
+            match engine.transcribe_ex(&pcm, speech_en) {
+                Ok((text, words)) => {
+                    let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let words_json: Vec<Value> = words
+                        .into_iter()
+                        .map(|(word, start, end, confidence)| {
+                            json!({
+                                "word": word,
+                                "start": start,
+                                "end": end,
+                                "confidence": confidence,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "ok": true,
+                        "text": text,
+                        "audio_ms": audio_ms,
+                        "took_ms": took_ms,
+                        "words": words_json,
+                    })
+                }
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        other => json!({"ok": false, "error": format!("Unsupported mode: {other}")}),
+    }
+}
+
+fn run_worker_stdio(model: &std::path::Path, compute_str: &str) -> Result<()> {
+    use std::io::BufRead;
+    let compute = three_yiddish::asr::Compute::parse(compute_str)
+        .ok_or_else(|| anyhow::anyhow!("compute must be gpu or cpu"))?;
+    let t0 = std::time::Instant::now();
+    let engine = three_yiddish::frontier::Engine::load(model, compute)?;
+    let load_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "{}",
+        json!({"ready": true, "engine": engine.compute().name(), "load_ms": load_ms})
+    )?;
+    out.flush()?;
+
+    let stdin = io::stdin();
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = handle_worker_line(&engine, trimmed);
+        writeln!(out, "{resp}")?;
+        out.flush()?;
+    }
     Ok(())
 }

@@ -23,21 +23,29 @@ def run(*args):
     return subprocess.check_output(args, text=True)
 
 
-def inspect(apk, tag, code):
-    badging = run(TOOLS / "aapt", "dump", "badging", apk)
-    expected = f"package: name='org.tripleu.yiddish' versionCode='{code}' versionName='{tag[5:]}'"
-    if not badging.startswith(expected) or "application-debuggable" in badging:
-        raise SystemExit("Refusing mismatched or debuggable APK")
+def check_contents(apk, abis=("arm64-v8a", "x86_64")):
+    libraries = ("libyiddish.so", "lib3yiddish_cli.so", "libc++_shared.so")
+    expected = {f"lib/{abi}/{lib}" for abi in abis for lib in libraries}
     with ZipFile(apk) as package:
-        if len(set(package.namelist())) != len(package.namelist()) or package.testzip():
+        names = set(package.namelist())
+        if len(names) != len(package.namelist()) or package.testzip():
             raise SystemExit("Duplicate or corrupt APK entries")
-        required = {"classes.dex", "AndroidManifest.xml"}
-        for abi in ("arm64-v8a", "x86_64"):
-            for lib in ("libyiddish.so", "lib3yiddish_cli.so", "libc++_shared.so"):
-                required.add(f"lib/{abi}/{lib}")
-        for name in sorted(required):
+        if {name for name in names if name.startswith("lib/")} != expected:
+            raise SystemExit("Unexpected native payload in " + str(apk))
+        if any(name.lower().endswith((".gguf", ".3ylx", ".onnx")) for name in names):
+            raise SystemExit("Models must be installed separately")
+        expected.update(("AndroidManifest.xml", "classes.dex"))
+        for name in sorted(expected):
             if not package.getinfo(name).file_size:
                 raise SystemExit(f"Empty APK entry: {name}")
+
+
+def inspect(apk, tag, code):
+    badging = run(TOOLS / "aapt", "dump", "badging", apk)
+    expected = f"package: name='org.tripleu.yiddish' versionCode='{code}' versionName='{tag[1:]}'"
+    if not badging.startswith(expected) or "application-debuggable" in badging:
+        raise SystemExit("Refusing mismatched or debuggable APK")
+    check_contents(apk)
     run(TOOLS / "zipalign", "-c", "-P", "16", "4", apk)
 
 

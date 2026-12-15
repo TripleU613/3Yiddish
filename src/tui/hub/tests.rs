@@ -173,20 +173,51 @@ async fn interrupted_login_cannot_apply_late_result() {
 }
 
 #[test]
-fn live_requires_a_local_choice_before_opening_the_microphone() {
-    for reader in [true, false] {
+fn signed_out_microphone_actions_keep_hosted_and_leave_mic_closed() {
+    for action in 0..3 {
         let mut s = screen();
-        if reader {
-            super::super::reader::toggle(&mut s, false)
-        } else {
-            start_live(&mut s, false)
+        match action {
+            0 => super::super::reader::toggle(&mut s, false),
+            1 => start_live(&mut s, false),
+            _ => choose(&mut s, Dictate),
         }
-        assert!(s.live.is_none() && s.hub.hosted);
-        assert!(render(&mut s, 80, 24).0.contains("local service"));
-        press(&mut s, KeyCode::Enter);
-        assert!(!s.hub.hosted);
-        assert_eq!(s.pending_key, Some(KeyCode::F(if reader { 9 } else { 11 })));
+        assert!(s.live.is_none() && s.recording.is_none() && s.hub.hosted);
+        assert!(render(&mut s, 80, 24).0.contains("Sign in"));
     }
+}
+
+#[test]
+fn chat_keeps_the_speech_route_and_drafts() {
+    let mut s = screen();
+    s.hub.account = Some(("example".into(), Some(1)));
+    s.input = "draft".into();
+    choose(&mut s, Speech);
+    choose(&mut s, LocalChat);
+    assert!(s.chat && s.hub.hosted && s.hub.speech);
+    choose(&mut s, English);
+    assert!(!s.chat && s.hub.hosted && !s.hub.speech);
+    assert_eq!(s.input, "draft");
+    choose(&mut s, Local);
+    choose(&mut s, Yiddish);
+    assert!(!s.hub.hosted);
+    choose(&mut s, Speech);
+    assert!(!s.hub.hosted && s.hub.opened());
+    choose(&mut s, ConfirmSpeech);
+    assert!(LiveHost::selected(&s).unwrap().english);
+}
+
+#[test]
+fn dictated_text_stays_in_the_current_draft() {
+    let mut s = screen();
+    s.hub.hosted = false;
+    s.busy = true;
+    s.input = "existing".into();
+    s.other_input = "other".into();
+    let (tx, _) = mpsc::unbounded_channel();
+    events::apply(&mut s, Update::Dictated(Ok("שלום".into())), &tx);
+    assert_eq!(s.input, "existing שלום");
+    assert_eq!(s.other_input, "other");
+    assert!(s.plain_log.is_empty() && !s.busy);
 }
 
 #[test]
@@ -297,4 +328,268 @@ fn service_badges_share_a_single_tab_stop() {
     s.focus = Some(Click::Service);
     crate::tui::navigation::advance(&mut s, &hits, false);
     assert_ne!(s.focus, Some(Click::Service));
+}
+
+#[tokio::test]
+async fn login_cancel_save_lock_and_logout_transitions() {
+    let mut s = screen();
+    // Waiting on browser is cancelable via Esc and never sets an account.
+    s.hub.panel = Some(Panel::new(
+        "3Yiddish",
+        "Finish signing in with JTech Forums in your browser. Esc cancels.",
+    ));
+    s.hub.launch(std::future::pending(), true);
+    assert!(s.hub.work.as_ref().unwrap().cancel);
+    press(&mut s, KeyCode::Esc);
+    assert!(s.hub.work.is_none() && s.hub.account.is_none());
+
+    // Saving an accepted session is NOT cancelable via Esc.
+    s.hub.panel = Some(Panel::new("JTech Forums", "Saving your session…"));
+    let (tx, rx) = oneshot::channel::<()>();
+    s.hub.launch(
+        async move {
+            let _ = rx.await;
+            Ok(Reply::Balance("fixture".into(), 150))
+        },
+        false,
+    );
+    press(&mut s, KeyCode::Esc);
+    assert!(s.hub.work.is_some());
+    let _ = tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !poll(&mut s) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.hub.account, Some(("fixture".into(), Some(150))));
+    assert!(render(&mut s, 80, 24).0.contains("150 credits"));
+
+    #[cfg(not(target_os = "android"))]
+    {
+        s.hub.apply(Reply::LocalLogout, true).unwrap();
+        assert!(s.hub.account.is_none());
+        assert!(render(&mut s, 80, 24).0.contains("Signed out locally"));
+    }
+
+    s.hub.account = Some(("fixture".into(), Some(150)));
+    s.hub.job_id = "job-old".into();
+    s.hub.apply(Reply::SignedOut, true).unwrap();
+    assert!(s.hub.account.is_none() && s.hub.job_id.is_empty());
+    assert!(render(&mut s, 80, 24).0.contains("JTech Forums sign-in"));
+}
+
+#[tokio::test]
+async fn contribution_clip_zip_link_and_dispute_round_trips() -> Result<()> {
+    let mut s = screen();
+    s.hub.account = Some(("fixture".into(), Some(150)));
+    choose(&mut s, Earn);
+    let earn = render(&mut s, 80, 24).0;
+    for label in [
+        "Correct a clip",
+        "Upload a ZIP",
+        "Submit a link",
+        "My submissions",
+    ] {
+        assert!(earn.contains(label), "{earn}");
+    }
+
+    // Clip staging, oversized rejection, transient retry keeping edited draft, and cleanup.
+    s.hub.apply(
+        Reply::Clip(client::Clip {
+            id: "c1".into(),
+            draft: "שלום".into(),
+            audio: crate::asr::wav(&[0.0; 160])?,
+        }),
+        true,
+    )?;
+    let wav_path = s.hub.clip_path.clone().unwrap();
+    assert!(wav_path.is_file());
+    let oversized = "א".repeat(4001);
+    s.hub.panel = Some(Panel::form(
+        "Correct a clip",
+        "",
+        oversized,
+        "Submit",
+        Correct,
+    ));
+    assert!(s.hub.perform(Correct, false).is_err());
+    assert!(s.hub.clip.is_some() && wav_path.is_file());
+
+    // Simulate transient error during Correct: keeps clip and edited draft.
+    s.hub.clip.as_mut().unwrap().draft = "שלום עליכם".into();
+    s.hub.panel = Some(Panel::new("Earn credits", "Submitting correction…"));
+    s.hub
+        .launch(async { Err(anyhow::anyhow!("transient 503")) }, false);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !poll(&mut s) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(s.hub.panel.as_ref().unwrap().value(), "שלום עליכם");
+    assert!(wav_path.is_file());
+
+    // ReviewClosed clears clip and removes temp WAV.
+    s.hub.launch(
+        async { Err(client::ReviewClosed::AlreadySubmitted.into()) },
+        false,
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !poll(&mut s) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(s.hub.clip.is_none() && !wav_path.exists());
+
+    // Successful message also cleans up a staged clip.
+    s.hub.apply(
+        Reply::Clip(client::Clip {
+            id: "c2".into(),
+            draft: "גוט".into(),
+            audio: crate::asr::wav(&[0.0; 160])?,
+        }),
+        true,
+    )?;
+    let wav2 = s.hub.clip_path.clone().unwrap();
+    s.hub.apply(Reply::Message("pending".into()), true)?;
+    assert!(s.hub.clip.is_none() && !wav2.exists());
+
+    // ZIP staging, note limit check, progress display, and UnconfirmedUpload receipt.
+    #[cfg(not(target_os = "android"))]
+    {
+        let dir = std::env::temp_dir().join(format!("3y-tui-zip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let zip_path = dir.join("sample.zip");
+        std::fs::write(&zip_path, b"PK\x03\x04demo")?;
+        choose(&mut s, Archive);
+        input(&mut s, Event::Paste(zip_path.display().to_string()));
+        choose(&mut s, Note);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !poll(&mut s) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(s.hub.archive.is_some());
+        assert!(render(&mut s, 80, 24).0.contains("sample.zip"));
+        s.hub.panel = Some(Panel::form(
+            "Review ZIP",
+            "",
+            "א".repeat(1001),
+            "Send",
+            Upload,
+        ));
+        assert!(s.hub.perform(Upload, false).is_err());
+        assert!(s.hub.archive.is_some());
+
+        let (ptx, prx) = sync::channel();
+        let (utx, urx) = oneshot::channel::<Result<Reply>>();
+        s.hub.upload_progress = Some(prx);
+        s.hub.panel = Some(Panel::new("Earn credits", "Uploading for review…"));
+        s.hub.launch(async move { urx.await? }, false);
+        ptx.send(client::UploadProgress::Uploading(50)).unwrap();
+        assert!(poll(&mut s));
+        assert!(s.hub.panel.as_ref().unwrap().body.contains("50"));
+
+        utx.send(Err(anyhow::Error::msg(client::UnconfirmedUpload {
+            submission_id: "sub_999".into(),
+        })))
+        .ok();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !poll(&mut s) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(s.hub.account.is_some());
+        assert!(render(&mut s, 80, 24).0.contains("sub_999"));
+        let _ = std::fs::remove_file(zip_path);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    // SubmitLink form opens and Dispute rejects missing reason cleanly.
+    choose(&mut s, SubmitLink);
+    assert!(render(&mut s, 80, 24).0.contains("Submit a link"));
+    choose(&mut s, Dispute);
+    input(&mut s, Event::Paste("sub_only".into()));
+    assert!(s.hub.perform(SendDispute, false).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn paid_job_completion_recovery_and_no_silent_local_switch() -> Result<()> {
+    let mut s = screen();
+    s.hub.account = Some(("fixture".into(), Some(150)));
+    s.input = "א גוטן".into();
+    let (tx, reply) = oneshot::channel();
+    let (qtx, queued) = sync::channel();
+    s.hub.submission = Some(Submission {
+        started: std::time::Instant::now(),
+        task: tokio::spawn(std::future::pending()),
+        reply,
+        queued,
+        source: Source::Text("א גוטן".into()),
+        private: false,
+    });
+    s.busy = true;
+    qtx.send("job_42".into()).unwrap();
+    tx.send(Ok(json!({"text": "Good day", "job_id": "job_42"})))
+        .unwrap();
+    assert!(poll(&mut s));
+    assert!(!s.busy && s.input.is_empty());
+    assert_eq!(s.hub.job_id, "job_42");
+    assert_eq!(
+        s.plain_log,
+        vec![(true, "א גוטן".into()), (false, "Good day".into())]
+    );
+    // Completed hosted job invalidates cached balance and starts a background refresh.
+    assert_eq!(s.hub.account, Some(("fixture".into(), None)));
+    assert!(s.hub.work.is_some());
+    s.hub.work = None;
+
+    // Recovered hosted job stays in the panel and never enters plain_log or saved history.
+    s.hub.apply(
+        Reply::Job(json!({"job_id": "job_99", "status": "running"})),
+        true,
+    )?;
+    assert!(render(&mut s, 80, 24).0.contains("Check again"));
+    s.hub.apply(
+        Reply::Job(json!({"job_id": "job_99", "status": "completed", "text": "recovered only"})),
+        true,
+    )?;
+    assert!(render(&mut s, 80, 24).0.contains("recovered only"));
+    assert!(!s.plain_log.iter().any(|(_, t)| t.contains("recovered")));
+    assert!(!serde_json::to_string(&Resume::capture(&s))?.contains("recovered"));
+
+    // No PaidIssue ever silently switches from Hosted to Local.
+    for issue in [
+        client::PaidIssue::Unavailable,
+        client::PaidIssue::Offline { refunded: false },
+        client::PaidIssue::Offline { refunded: true },
+        client::PaidIssue::AudioLimit(15),
+        client::PaidIssue::Paused,
+        client::PaidIssue::Capacity,
+        client::PaidIssue::RateLimited,
+        client::PaidIssue::Credits,
+    ] {
+        s.hub.hosted = true;
+        s.hub.account = Some(("fixture".into(), Some(100)));
+        let (tx, reply) = oneshot::channel();
+        s.hub.submission = Some(Submission {
+            started: std::time::Instant::now(),
+            task: tokio::spawn(std::future::pending()),
+            reply,
+            queued: sync::channel().1,
+            source: Source::Text("test".into()),
+            private: false,
+        });
+        s.busy = true;
+        tx.send(Err(issue.into())).unwrap();
+        assert!(poll(&mut s));
+        assert!(s.hub.hosted && !s.busy);
+    }
+    Ok(())
 }

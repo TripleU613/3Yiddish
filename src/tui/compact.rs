@@ -40,7 +40,7 @@ pub(super) fn draw(f: &mut Frame, s: &Screen) -> Vec<Hit> {
         Paragraph::new(title).style(Style::default().fg(color)),
         row(0),
     );
-    if s.hub.hosted {
+    if s.hub.hosted && !live_active(s) {
         if let Some(sec) = s.hub.elapsed() {
             f.render_widget(
                 Paragraph::new(format!("{} {}", s.hub.status(), clock(sec)))
@@ -52,13 +52,18 @@ pub(super) fn draw(f: &mut Frame, s: &Screen) -> Vec<Hit> {
             super::hub::header(f, s, &mut hits, row(0), 0);
         }
     }
-    if !s.hub.hosted
+    if (!s.hub.hosted || live_active(s) || s.notice.is_empty())
         && (crate::audio::LIVE_CAPTURE || live_active(s))
         && !s.busy
         && !recording(s)
         && s.correction.is_none()
     {
-        let button = Rect::new(area.right() - 6, 0, 6, 1);
+        let button = Rect::new(
+            area.right() - 6,
+            u16::from(s.hub.hosted && !live_active(s)),
+            6,
+            1,
+        );
         let style = Style::default().fg(THEME_ACCENT);
         let style = if s.over(button) {
             style.add_modifier(Modifier::REVERSED)

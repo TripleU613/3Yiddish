@@ -38,8 +38,6 @@ global DialogArt {
     private property <image> empty;
     // Keep command identifiers separate from the text presented to users.
     public pure function action-label(name: string) -> string {
-        if name == "Use local reader" { return "Live Reader"; }
-        if name == "Use local captions" { return "Live Captions"; }
         if name == "Local engine" { return "On-device AI"; }
         if name == "Start engine" { return "Start on-device AI"; }
         if name == "Stop engine" { return "Stop on-device AI"; }
@@ -78,7 +76,7 @@ global DialogArt {
         if name == "Sharing" { return @image-url("icons/dialog/share.svg"); }
         if name == "Local history" || name == "Sessions" { return @image-url("icons/dialog/history.svg"); }
         if name == "Phone link" { return @image-url("icons/desktop/phone.svg"); }
-        if name == "Live Reader" || name == "Live Captions" || name == "Use local reader" || name == "Use local captions" { return @image-url("icons/desktop/live.svg"); }
+        if name == "Live Reader" || name == "Live Captions" { return @image-url("icons/desktop/live.svg"); }
         if name == "Enable auto-download" || name == "Download update" || name == "Save package" || name == "Review update" || name == "Install update" || name == "Terminal session" || name == "Save a copy" || name == "Save session" || name == "Export" || name == "Download model" || name == "Save on this device" { return @image-url("icons/desktop/download.svg"); }
         if name == "Play clip" || name == "Start batch" { return @image-url("icons/desktop/play.svg"); }
         if name == "Submit correction" || name == "Save changes" { return @image-url("icons/desktop/check.svg"); }
@@ -271,7 +269,22 @@ component Chip inherits Rectangle {
         label: !root.show-hint || root.hint == root.label ? "" : root.hint;
         activate => { root.tap(); }
     }
-    hit := TouchArea { enabled: root.active; mouse-cursor: pointer; pointer-event(e) => { if e.kind == PointerEventKind.down { root.held = false; } } clicked => { if !root.held { root.tap(); } } }
+    out property <bool> pressing: hit.pressed;
+    out property <length> pointer-x: hit.mouse-x;
+    callback slide-release(length);
+    hit := TouchArea {
+        enabled: root.active; mouse-cursor: pointer;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { root.held = false; }
+            if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && !root.held
+                && self.mouse-y >= 0px && self.mouse-y < self.height
+                && (self.mouse-x < 0px || self.mouse-x >= self.width) {
+                root.held = true;
+                root.slide-release(self.mouse-x);
+            }
+        }
+        clicked => { if !root.held { root.tap(); } }
+    }
 }
 
 component MenuRow inherits Chip {
@@ -1056,7 +1069,7 @@ export component AppWindow inherits Window {
         running: root.busy;
         triggered => { root.tick += 1; }
     }
-    private property <string> notice: root.processing ? "" : root.finishing-live ? "Finishing captions" : root.live ? "" : root.recording ? "● Recording" : root.busy ? "◌ " + (root.activity == "" ? "Working" : root.activity) : "";
+
     in-out property <string> draft;
     public function review-draft(end: int) {
         if input.enabled {
@@ -1084,7 +1097,7 @@ export component AppWindow inherits Window {
     private property <bool> dockable: keys.width >= 780px && keys.height >= 400px;
     private property <bool> docked: root.dockable && !root.collapsed && !Takes.active && !root.live;
     private property <length> rail: root.docked ? 214px : 0px;
-    private property <length> mark: keys.width < 500px ? 17px : 22px;
+    private property <length> mark: clamp((keys.width - 160px) * 14 / 86, 10px, keys.width < 500px ? 17px : 22px);
     private property <bool> overlay: root.panel != "" || root.flyout != "";
     changed overlay => { root.modal-changed(root.overlay); Terminal.dialog = root.overlay; }
     changed flyout => { if root.flyout == "" { root.hovering = false; } }
@@ -1142,12 +1155,13 @@ export component AppWindow inherits Window {
     in property <bool> correcting;
     callback pick-word(int,int);
     callback message-action(int, string);
-    private property <bool> narrow: self.width < 640px;
+    private property <bool> narrow: keys.width < 640px;
+    private property <length> header-height: root.height - root.safe-area-insets.top - root.safe-area-insets.bottom < 350px ? 48px : narrow ? 64px : 68px;
     private property <bool> ready: !busy && !recording && !live;
     // Reserve space for seek targets before the six review actions crowd the waveform.
     private property <bool> review-wave: !Takes.active && !recording && file != "" && own-take && take-note.duration != "";
-    private property <bool> processing: root.busy && !Takes.active && !root.live && !root.finishing-live && root.panel == "" && (root.waiting-for-reply || root.file != "");
-    private property <bool> stacked-review: !root.processing && review-wave && root.width - root.rail < 510px;
+    private property <bool> processing: root.busy && !Takes.active && !root.live && !root.recording && root.panel == "";
+    private property <bool> stacked-review: !root.processing && review-wave && keys.width - root.rail < 510px;
     private property <bool> send: !Takes.active && (draft != "" || composing != "" || file != "");
     private property <length> edge: narrow ? 10px : 18px;
     private property <length> gutter: root.live || Takes.active ? root.edge : root.narrow ? 10px : clamp(keys.width * 0.03, 18px, 48px);
@@ -1293,7 +1307,8 @@ export component AppWindow inherits Window {
             x: 0; y: 0; width: parent.width; height: parent.height;
             HorizontalLayout {
                 padding-left: root.narrow ? 10px : 18px; padding-right: root.narrow ? 10px : 18px;
-                z: 1; height: root.narrow ? 64px : 68px; padding-top: 10px; padding-bottom: 10px;
+                z: 1; height: root.header-height;
+                padding-top: (root.header-height - 44px) / 2; padding-bottom: self.padding-top;
                 spacing: root.narrow ? 2px : 8px;
                 Rectangle {
                     width: root.mark * 86 / 14;
@@ -1313,14 +1328,18 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                Rectangle {
-                    horizontal-stretch: 1;
-                    if !root.narrow: Text { width: parent.width; text: root.panel == "" ? root.notice : ""; color: root.recording || root.live ? Theme.red : Theme.soft; overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
+                // Keep the header a single row regardless of the active operation.
+                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                if root.model-sharing && !Takes.active: Chip {
+                    label: keys.width >= (root.credit-status == "Sign in" ? 400px : 320px) ? "Sharing on" : "";
+                    hint: "Sharing on · Manage hosted model sharing";
+                    art: @image-url("icons/dialog/share.svg"); fill: Theme.tile;
+                    active: root.ready; tap => { root.command("Hosted privacy"); }
                 }
                 if !Takes.active && root.phone-active && !root.narrow: NavButton { art: @image-url("icons/desktop/phone.svg"); hint: "Pair phone"; active: root.ready; tap => { root.command("Pair phone"); } }
                 if Takes.active: NavButton { art: @image-url("icons/desktop/close.svg"); hint: "Back"; tap => { root.command("Close"); } }
                 if !Takes.active && root.credit-status == "Sign in": Chip {
-                    label: "Sign in"; hint: "Sign in with JTech Forums";
+                    label: keys.width < 310px ? "" : "Sign in"; hint: "Sign in with JTech Forums";
                     art: @image-url("icons/dialog/jtech-mark.svg"); fill: Theme.accent; tint: Theme.page;
                     active: root.ready; tap => { root.command("Account"); }
                 }
@@ -1332,7 +1351,7 @@ export component AppWindow inherits Window {
                         Rectangle {
                             height: 34px; width: self.height; border-radius: 17px; background: Theme.tile;
                             if root.username == "": Image { width: 21px; height: 21px; colorize: Theme.accent; source: @image-url("icons/dialog/account.svg"); }
-                            if root.username != "": Text { text: root.initials(root.username); color: Theme.accent; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; font-size: 14px; }
+                            if root.username != "": Text { width: parent.width - 4px; overflow: elide; font-family: root.face(root.username); text: root.initials(root.username); color: Theme.accent; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; font-size: 14px; }
                         }
                     }
                     Timer {
@@ -1344,12 +1363,6 @@ export component AppWindow inherits Window {
                     tap => { root.hovering = false; root.flyout = "Account"; }
                 }
             }
-            if root.model-sharing && !Takes.active: HorizontalLayout {
-                height: 44px;
-                Rectangle { horizontal-stretch: 1; }
-                Chip { label: "Sharing on"; hint: "Manage hosted model sharing"; art: @image-url("icons/dialog/share.svg"); fill: Theme.tile; active: root.ready; tap => { root.command("Hosted privacy"); } }
-            }
-            if root.narrow && root.notice != "" && root.panel == "": Text { text: root.notice; color: root.recording || root.live ? Theme.red : Theme.soft; horizontal-alignment: center; wrap: word-wrap; }
             Rectangle { height: 1px; background: Theme.line; }
             if root.dictation != "": HorizontalLayout {
                 height: 48px; spacing: 6px;
@@ -1401,7 +1414,7 @@ export component AppWindow inherits Window {
                                     background: self.audio-row ? Theme.surface : msg.mine ? Theme.accent : Theme.tile;
                                     border-width: self.audio-row ? 1px : 0px; border-color: Theme.line; border-radius: 17px;
                                     private property <bool> rtl: root.rtl(msg.body);
-                                    private property <bool> pickable: !msg.mine && (root.correcting || (msg.timed && root.ready && root.file == ""));
+                                    private property <bool> pickable: !msg.mine && (root.correcting || (msg.timed && Transport.playing && root.playing-message == i - 1 && root.ready && root.file == ""));
                                     private property <bool> note: msg.mine && msg.cached && msg.note.duration != "";
                                     preferred-width: self.note ? min(stage.width * 0.9, 416px) : min(stage.width * 0.75, 760px, bubble.preferred-width + 32px);
                                     horizontal-stretch: 0;
@@ -1447,6 +1460,9 @@ export component AppWindow inherits Window {
                                         line-height: text-line.preferred-height;
                                     }
                                     over := TouchArea {
+                                        accessible-role: button;
+                                        accessible-label: msg.body;
+                                        accessible-action-default => { root.touched = root.touched == i ? -1 : i; }
                                         mouse-cursor: pointer;
                                         clicked => {
                                             root.touched = root.touched == i ? -1 : i;
@@ -1503,13 +1519,6 @@ export component AppWindow inherits Window {
                                             tap => { message-box.options = !message-box.options; }
                                         }
                                     }
-                                }
-                                if !msg.mine && root.ready && root.file == "": Chip {
-                                    width: 44px; height: 44px; label: "•••";
-                                    hint: root.touched == i ? "Hide actions" : "Message actions";
-                                    fill: root.touched == i ? Theme.tile : transparent;
-                                    tint: root.touched == i ? Theme.accent : Theme.soft;
-                                    tap => { root.touched = root.touched == i ? -1 : i; }
                                 }
                                 if !msg.mine: Rectangle { horizontal-stretch: 1; }
                             }
@@ -1580,10 +1589,13 @@ export component AppWindow inherits Window {
                         opacity: (root.caption == "" ? 0.48 : 0.19) + 0.12 * sin(animation-tick() / 21ms * 1deg + i * 47deg);
                     }
                     if stage.shore > 0px: Rectangle {
-                        x: parent.width * 0.16 - self.width / 2; y: 1px;
-                        width: 38px; height: 38px;
-                        background: @radial-gradient(circle, Theme.accent.transparentize(0.78), transparent 69%);
-                        Image { width: 100%; height: 100%; source: @image-url("icons/crescent.svg"); colorize: Theme.accent; }
+                        x: parent.width * 0.16 - self.width / 2; y: 0px;
+                        width: 56px; height: 56px;
+                        background: @radial-gradient(circle, Theme.accent.transparentize(0.86), transparent 70%);
+                        Image {
+                            width: root.narrow ? 27px : 33px; height: self.width;
+                            source: @image-url("icons/crescent.svg"); colorize: Theme.icon;
+                        }
                     }
                     if stage.shore > 0px: Rectangle {
                         height: stage.shore; y: parent.height - self.height;
@@ -1624,17 +1636,28 @@ export component AppWindow inherits Window {
                             self.last-row = self.row-step;
                         }
                         vertical-stretch: 1;
-                        content-height: transcript.preferred-height;
-                        private property <length> line: max(1px, sample.preferred-height);
-                        sample := Text { visible: false; text: "א"; font-family: root.face(root.caption); font-size: transcript.font-size; }
-                        private property <int> lines: root.reader && transcript.text != "" ? round(transcript.preferred-height / line) : 0;
+                        // Reserve the fractional row below the last rule so following never crops the top row.
+                        content-height: transcript.preferred-height + (root.reader && self.visible-height >= self.line ? mod(self.visible-height, self.line) : 0px);
+                        // Slint rounds preferred-height up. Measure many rows for the
+                        // count only, then distribute the rules over the actual text block.
+                        sample := Text {
+                            private property <string> eight: "א\nא\nא\nא\nא\nא\nא\nא\n";
+                            private property <string> block: eight + eight + eight + eight;
+                            visible: false; text: block + block + block + block + "א";
+                            font-family: transcript.font-family; font-size: transcript.font-size;
+                            line-height-factor: transcript.line-height-factor;
+                        }
+                        private property <length> pitch: max(1px, sample.preferred-height / 129);
+                        private property <int> rows: max(1, round(transcript.preferred-height / pitch));
+                        private property <length> line: transcript.text == "" ? pitch : max(1px, transcript.preferred-height / rows);
+                        private property <int> lines: root.reader && transcript.text != "" ? rows : 0;
                         private property <duration> started: -1s;
                         changed lines => { started = animation-tick(); }
                         private property <float> remain: clamp(1 - (animation-tick() - started) / 260ms, 0, 1);
                         private property <int> first-line: max(0, floor(-self.content-y / line));
                         for offset in min(max(0, history.lines - history.first-line), ceil(history.visible-height / history.line) + 1): Rectangle {
                             private property <int> n: history.first-line + offset;
-                            height: 1px; y: (n + 1) * history.line - 1px;
+                            height: 1px; y: (n + 1) * history.line - self.height;
                             width: history.visible-width * (n + 1 == history.lines ? 1 - history.remain * history.remain * history.remain : 1);
                             x: history.visible-width - self.width; background: Theme.accent.transparentize(0.76);
                         }
@@ -1642,7 +1665,8 @@ export component AppWindow inherits Window {
                             width: history.visible-width; height: self.preferred-height; x: 0px; y: 0px;
                             horizontal-alignment: right;
                             text: root.reader && root.phase < 1 ? root.previous-caption : root.caption;
-                            font-family: root.face(root.caption); wrap: word-wrap; color: Theme.text;
+                            font-family: root.face(self.text); wrap: word-wrap; color: Theme.text;
+                            line-height-factor: root.reader ? 1.32 : 1;
                             font-size: root.narrow ? 21px : 25px;
                         }
                     }
@@ -1664,15 +1688,6 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if root.busy && root.finishing-live && root.preview == "" && root.panel == "": HorizontalLayout {
-                height: 44px; alignment: start;
-                if root.finishing-live: Chip {
-                    label: "Stop waiting"; hint: "Stop waiting and keep available captions";
-                    art: @image-url("icons/desktop/stop.svg"); tint: Theme.red;
-                    tap => { root.command("Stop waiting"); }
-                }
-                Image { width: 140px; height: 42px; source: root.ribbon(mod(root.tick,60),Theme.tile,Theme.accent,Theme.accent.mix(Theme.tile,58%)); }
-            }
             if Transport.playing && root.panel == "" && (!root.inline-player || root.player-away): PlayerBar { }
             if root.stacked-review: Rectangle {
                 height: 44px; background: Theme.tile; border-radius: 15px;
@@ -1691,12 +1706,13 @@ export component AppWindow inherits Window {
                     private property <int> elapsed: max(0, floor((animation-tick() - self.started) / 1s));
                     private property <int> seconds: mod(self.elapsed, 60);
                     Image {
-                        width: clamp(composer.width - (root.can-cancel-transcription ? 222px : 168px), 36px, 90px); height: 48px;
+                        width: clamp(composer.width - (root.can-cancel-transcription || root.finishing-live ? 222px : 168px), 36px, 90px); height: 48px;
                         image-fit: contain;
                         source: root.ribbon(mod(root.tick,60),Theme.page,Theme.accent,Theme.icon);
                     }
                     Text {
-                        text: root.activity == "" ? "Processing" : root.activity;
+                        text: root.finishing-live ? "Finishing captions" : root.activity == "" ? "Processing" : root.activity;
+                        min-width: 0px;
                         color: Theme.text; font-size: 14px; font-weight: 500;
                         vertical-alignment: center; overflow: elide;
                     }
@@ -1705,25 +1721,29 @@ export component AppWindow inherits Window {
                         font-family: "Cousine"; font-size: 13px; color: Theme.soft;
                         vertical-alignment: center;
                     }
-                    if root.can-cancel-transcription: Chip {
+                    if root.finishing-live || root.can-cancel-transcription: Chip {
                         width: 44px; icon-size: 17px; border-radius: 22px;
                         art: @image-url("icons/desktop/stop.svg"); tint: Theme.red;
-                        hint: root.service == "Hosted" ? "Stop waiting · Esc" : "Cancel transcription · Esc";
-                        tap => { root.command("Cancel transcription"); }
+                        hint: root.finishing-live ? "Stop waiting and keep available captions" : root.service == "Hosted" ? "Stop waiting · Esc" : "Cancel transcription · Esc";
+                        tap => { root.command(root.finishing-live ? "Stop waiting" : "Cancel transcription"); }
                     }
                 }
                 private property <bool> expanded: !root.processing && !Takes.active && root.file == "" && !root.recording && !root.live;
-                private property <length> editor-height: self.expanded ? clamp(input.preferred-height + 22px, 44px, max(46px,min(126px,keys.height * 0.25))) : 0px;
-                height: self.visible ? self.editor-height + (root.narrow ? 69px : 82px) : 0px;
+                private property <bool> compact: self.width < 540px;
+                private property <length> mode-width: compact ? 44px : 150px;
+                private property <length> voice-width: compact ? 88px : 148px;
+                private property <length> trailing: voice-width + (root.send ? 44px : 0px) + 6px;
+                private property <length> editor-height: self.expanded ? clamp(input.preferred-height + 18px, 44px, max(46px,min(126px,keys.height * 0.25))) : 0px;
+                height: self.visible ? (self.expanded ? self.editor-height + 24px : root.narrow ? 69px : 82px) : 0px;
                 if self.expanded: Rectangle {
-                    y: 2px; height: composer.editor-height + 58px;
-                    border-color: Theme.line; border-width: 1px; border-radius: 18px;
+                    x: 50px; width: parent.width - 50px; y: 2px; height: composer.editor-height + 10px;
+                    border-color: Theme.line; border-width: 1px; border-radius: 27px;
                     background: Theme.surface;
+                    Rectangle { x: composer.mode-width + 5px; width: 1px; height: 26px; background: Theme.line; }
                 }
                 Rectangle {
-                    visible: !root.processing; x: self.inset; y: composer.expanded ? 4px : 8px;
-                    private property <length> inset: composer.expanded ? 5px : 0px;
-                    width: parent.width - (composer.expanded ? 10px : root.own-take && root.ready && !Takes.active ? 96px : 48px);
+                    visible: !root.processing; x: composer.expanded ? 56px + composer.mode-width : 0px; y: composer.expanded ? 7px : 8px;
+                    width: composer.expanded ? max(1px, parent.width - self.x - composer.trailing) : parent.width - (root.own-take && root.ready && !Takes.active ? 96px : 48px);
                     height: composer.expanded ? composer.editor-height : 48px;
                     border-radius: 16px; background: composer.expanded ? transparent : Theme.tile;
                     if !Takes.active && root.file != "" && !root.recording: HorizontalLayout {
@@ -1755,9 +1775,9 @@ export component AppWindow inherits Window {
                         if root.live: Text {
                             text: root.live-label; color: Theme.red; font-size: 13px;
                             vertical-alignment: center; overflow: elide;
-                            max-width: parent.width * 0.58;
+                            min-width: 0px; max-width: max(0px, parent.width - elapsed-clock.preferred-width - 54px);
                         }
-                        Text { text: root.clock; font-family: "Cousine"; color: Theme.red; vertical-alignment: center; }
+                        elapsed-clock := Text { text: root.clock; font-family: "Cousine"; color: Theme.red; vertical-alignment: center; }
                         meter := Rectangle {
                             horizontal-stretch: 1; clip: true;
                             private property <int> count: max(0,floor(self.width / 10px));
@@ -1778,13 +1798,13 @@ export component AppWindow inherits Window {
                         }
                     }
                     if !Takes.active && !root.recording && root.file == "" && ((root.draft == "" && root.composing == "") || !root.ready): Text {
-                        x: 16px; width: parent.width - 30px; color: Theme.soft; font-size: 14px; vertical-alignment: center; overflow: elide;
-                        text: root.mode == "Chat" ? "Message" : root.mode == "English to Yiddish" ? "Type English to translate" : root.mode == "Yiddish to English" ? "Type Yiddish to translate" : "Record audio or type Yiddish to translate";
+                        x: 6px; width: max(1px,parent.width - 10px); color: Theme.soft; font-size: 14px; vertical-alignment: center; overflow: elide;
+                        text: root.mode == "Chat" ? "Message" : composer.compact ? root.effective-mode : "Type or paste text";
                     }
                     draft-line := Text { visible: false; font-family: root.face(root.draft + root.composing); font-size: 16px; text: "א"; }
                     editor := Flickable {
                         visible: input.visible;
-                        x: 16px; y: 10px; width: parent.width - 30px; height: parent.height - 20px;
+                        x: 6px; y: 8px; width: max(1px, parent.width - 10px); height: parent.height - 16px;
                         content-width: self.width;
                         content-height: max(self.height, input.preferred-height);
                         interactive: self.content-height > self.height;
@@ -1814,30 +1834,58 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                HorizontalLayout {
-                    visible: !root.processing; y: composer.editor-height + (composer.expanded ? 7px : 8px); height: composer.expanded ? 44px : 48px; spacing: 4px;
-                    padding-left: composer.expanded ? 8px : 0px; padding-right: composer.expanded ? 8px : 0px;
-                    if composer.expanded: Chip { width: 44px; art: @image-url("icons/desktop/plus.svg"); tint: Theme.icon; hint: "Attach"; active: root.ready; tap => { root.flyout = "Attach"; } }
-                    if composer.expanded: Chip {
-                        width: min(root.send && root.document && composer.width >= 435px ? 194px : 130px, max(90px, composer.width - (composer.width >= 330px ? 201px : 166px)));
-                        border-radius: 10px; tint: Theme.icon; relaxed: true; chevron: true; icon-size: 18px;
-                        label: root.send && root.document && composer.width >= 435px ? root.effective-mode : root.effective-mode == "Speech to English" ? "Voice → EN" : root.effective-mode == "English to Yiddish" ? "EN → YI" : root.effective-mode == "Yiddish to English" ? "YI → EN" : root.effective-mode;
-                        art: composer.width < 325px ? DialogArt.icon("") : @image-url("icons/desktop/layers.svg");
-                        fill: Theme.tile; hint: root.effective-mode + " · Choose mode"; active: root.ready; tap => { root.command("Mode"); }
+                if composer.expanded: Rectangle {
+                    y: 7px + (composer.editor-height - 44px) / 2; height: 44px;
+                    Chip {
+                        x: 0px; width: 44px; border-radius: 22px; fill: Theme.tile;
+                        art: @image-url("icons/desktop/plus.svg"); tint: Theme.icon; hint: "Attach";
+                        active: root.ready; tap => { root.flyout = "Attach"; }
                     }
-                    Rectangle { horizontal-stretch: 1; }
-                    if composer.expanded && composer.width >= 330px: Chip {
-                        tint: Theme.text; relaxed: true; label: root.service == "Hosted" && composer.width > 410px ? "Live · local" : "Live"; art: @image-url("icons/desktop/live.svg"); hint: "On-device captions · hold for Live Reader";
-                        active: root.ready; can-hold: true; hold => { root.command("Live Reader"); } tap => { root.command("Live"); }
+                    Chip {
+                        x: 54px; width: composer.mode-width; border-radius: 22px;
+                        tint: Theme.icon; relaxed: true; chevron: true; icon-size: 18px;
+                        label: composer.compact ? "" : root.effective-mode == "Speech to English" ? "Voice → EN" : root.effective-mode == "English to Yiddish" ? "EN → YI" : root.effective-mode == "Yiddish to English" ? "YI → EN" : root.effective-mode;
+                        art: @image-url("icons/desktop/layers.svg");
+                        hint: root.effective-mode + " · Choose mode"; active: root.ready; tap => { root.command("Mode"); }
                     }
-                    if root.live || (composer.expanded && composer.width < 330px): Tool { hint: root.live ? (root.reader ? "Stop · hold for captions" : "Stop · hold for reader") : "On-device captions · hold for Live Reader"; active: root.live || root.ready; can-hold: true; hold => { root.command("Live Reader"); } icon: root.live ? "stop" : "live"; ink: root.live ? Theme.red : Theme.accent; tap => { root.command("Live"); } }
-                if root.own-take && root.ready && !Takes.active: Tool { icon: "mic"; hint: "Record again"; tap => { root.command("Record"); } }
-                if composer.expanded: Chip {
-                    width: 44px; border-radius: 11px; fill: Theme.accent; tint: Theme.page;
-                    hint: root.send ? (root.mode == "Chat" ? "Send" : root.effective-mode) : "Record"; active: root.ready;
-                    art: root.send ? @image-url("icons/desktop/send.svg") : @image-url("icons/desktop/mic.svg");
-                    tap => { root.command(root.send ? "Send" : "Record"); }
+                    if root.send: Chip {
+                        x: parent.width - composer.trailing; width: 44px; border-radius: 22px;
+                        hint: root.mode == "Chat" ? "Send" : root.effective-mode; active: root.ready;
+                        art: @image-url("icons/desktop/send.svg"); tap => { root.command("Send"); }
+                    }
+                    voice-switch := Rectangle {
+                        x: parent.width - self.width - 5px; width: composer.voice-width;
+                        height: 44px; border-radius: 22px; background: Theme.tile.mix(Theme.accent, 82%);
+                        private property <length> half: self.width / 2;
+                        private property <bool> to-live: mic.pressing ? mic.pointer-x >= half : captions.pressing ? captions.pointer-x >= 0px : captions.hot || captions.focused;
+                        Rectangle {
+                            x: voice-switch.to-live ? voice-switch.half : 0px; width: voice-switch.half;
+                            border-radius: 22px; background: Theme.accent;
+                            animate x { duration: 130ms; easing: ease-out; }
+                        }
+                        mic := Chip {
+                            x: 0px; width: parent.half; border-radius: 22px; active: root.ready;
+                            tint: voice-switch.to-live ? Theme.text : Theme.page;
+                            hint: "Record"; art: @image-url("icons/desktop/mic.svg");
+                            tap => { root.command("Record"); }
+                            slide-release(pos) => { if pos < voice-switch.width && pos >= voice-switch.half { root.command("Live"); } }
+                        }
+                        captions := Chip {
+                            x: parent.half; width: parent.half; border-radius: 22px; active: root.ready;
+                            tint: voice-switch.to-live ? Theme.page : Theme.text;
+                            label: composer.compact ? "" : "Live"; relaxed: true;
+                            art: @image-url("icons/desktop/live.svg"); hint: root.service == "Hosted" ? "Hosted Live · uses credits · hold for Live Reader" : "On-device captions · hold for Live Reader";
+                            can-hold: true; hold => { root.command("Live Reader"); }
+                            tap => { root.command("Live"); }
+                            slide-release(pos) => { if pos >= -voice-switch.half && pos < 0px { root.command("Record"); } }
+                        }
+                    }
                 }
+                HorizontalLayout {
+                    visible: !root.processing && !composer.expanded; y: 8px; height: 48px; spacing: 4px;
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.live: Tool { hint: root.reader ? "Stop · hold for captions" : "Stop · hold for reader"; can-hold: true; hold => { root.command("Live Reader"); } icon: "stop"; ink: Theme.red; tap => { root.command("Live"); } }
+                if root.own-take && root.ready && !Takes.active: Tool { icon: "mic"; hint: "Record again"; tap => { root.command("Record"); } }
                 if !composer.expanded && !root.live: Tool {
                     hint: root.recording && !root.live ? "Stop" : root.send ? "Send" : "Record"; active: !root.busy && !root.live && !Takes.retry;
                     ink: root.send && root.ready ? Theme.accent : Theme.red;
@@ -2303,11 +2351,9 @@ export component AppWindow inherits Window {
                                     item == "Diagnostics" && root.panel == "Chat settings" ? "Check the local AI service" :
                                     item == "Clear chat context" ? "Keep messages but start fresh for the next reply" :
                                     item == "Last reply JSON" ? "Inspect the local model response" :
-                                    item == "Use local reader" ? "Show large, animated words full screen" :
-                                    item == "Use local captions" ? "Show speech as scrolling text" :
                                     item == "Local engine" ? "Start, stop or configure speech recognition" :
                                     root.panel == "Contribute" ? (item == "Correct a clip" ? "Listen to 30 seconds and fix the text" : item == "Choose ZIP" ? "Submit recordings for review" : "Manage local recording preferences") :
-                                    root.panel == "Service" ? (item == "Hosted" ? "Process online using credits" : item == "Local" ? "Use a model on this device" : "") :
+                                    root.panel == "Service" ? (item == "Hosted" ? "Live streams audio. Dictation uploads on stop. Both use credits." : item == "Local" ? "Use a model on this device" : "") :
                                     root.panel != "Mode" ? "" :
                                     item == "Transcribe" ? "Speech to text in the same language" :
                                     item == "Speech to English" ? "Translate spoken Yiddish" :
@@ -2351,7 +2397,7 @@ export component AppWindow inherits Window {
         if root.notices.length > 0: VerticalLayout {
             width: min(380px, keys.width - 2 * root.edge);
             x: keys.width - self.width - root.edge;
-            y: keys.height > 360px && root.panel == "" ? 84px : 10px;
+            y: root.panel == "" ? root.header-height + 8px : 10px;
             height: self.preferred-height; spacing: 8px;
             for n[i] in root.notices: NoticeCard {
                 item: n;

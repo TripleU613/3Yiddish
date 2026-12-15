@@ -18,7 +18,7 @@ pub(super) fn loopback(builder: RequestBuilder) -> Result<RequestBuilder> {
     let url = request.url_mut();
     ensure!(matches!(
         url.host_str(),
-        Some("yiddish.tripleu.org" | "storage.invalid" | "fixture.r2.cloudflarestorage.com")
+        Some("3yiddish.tripleu.org" | "yiddish.tripleu.org" | "storage.invalid" | "fixture.r2.cloudflarestorage.com")
     ));
     ensure!(url.scheme() == "https");
     let addr = SERVER.get().context("No local test server")?;
@@ -57,6 +57,18 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
         .into_iter();
         let mut expected_login = ["locked", "offline", "once"].into_iter();
         let mut expected_bearer = "";
+        let mut chunks = [
+            ("stt", "false", "1000"),
+            ("speech_en", "true", "999"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+        ]
+        .into_iter();
         for (route, status, reply) in [
             ("POST /api/v1/auth/exchange", 200, r#"{"token":"3y_tok_locked"}"#),
             ("POST /api/v1/auth/revoke", 204, ""),
@@ -65,7 +77,7 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
             (
                 "POST /api/v1/auth/exchange",
                 200,
-                r#"{"token":"3y_tok_demo"}"#,
+                r#"{"token":"3y_tok_fixture"}"#,
             ),
             (
                 "GET /api/v1/credits",
@@ -109,6 +121,43 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
                 200,
                 r#"{"jtech_username":"fixture","balance_credits":12,"daily_audio_limit_min":15,"entries":[{"delta":-5,"balance_after":12,"created_at":1704067200,"reason":"stt_hold"},{"delta":15,"balance_after":17,"created_at":1704067100,"reason":"correction_reward"}]}"#,
             ),
+            (
+                "POST /api/v1/live/chunk",
+                200,
+                r#"{"status":"completed","text":"","balance_credits":12}"#,
+            ),
+            (
+                "POST /api/v1/live/chunk",
+                200,
+                r#"{"status":"completed","text":"hello","words":[],"audio_ms":999,"credits_charged":1,"balance_credits":11}"#,
+            ),
+            (
+                "POST /api/v1/live/chunk",
+                200,
+                r#"{"status":"completed","text":"שלום"}"#,
+            ),
+            ("POST /api/v1/live/chunk", 503, ""),
+            (
+                "POST /api/v1/live/chunk",
+                402,
+                "Insufficient credits. Earn credits in Contribute.",
+            ),
+            (
+                "POST /api/v1/live/chunk",
+                429,
+                "Daily audio limit (15 min/day) reached.",
+            ),
+            (
+                "POST /api/v1/live/chunk",
+                503,
+                "Live hosted engine is not ready yet. No credits charged.",
+            ),
+            (
+                "POST /api/v1/live/chunk",
+                503,
+                "Live hosted engine is busy or paused. No credits charged.",
+            ),
+            ("POST /api/v1/live/chunk", 401, ""),
             (
                 "POST /api/v1/transcribe",
                 202,
@@ -248,7 +297,9 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
                 .parse()?;
             let mut bytes = vec![0; n];
             reader.read_exact(&mut bytes)?;
-            let body = if route == "POST /api/v1/transcribe" && status == 202 {
+            let body = if route == "POST /api/v1/live/chunk"
+                || (route == "POST /api/v1/transcribe" && status == 202)
+            {
                 String::from_utf8_lossy(&bytes).into_owned()
             } else {
                 String::from_utf8(bytes)?
@@ -261,7 +312,7 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
                     assert_eq!(v["platform"], "android");
                     let code = expected_login.next().unwrap();
                     assert_eq!(v["code"], code);
-                    expected_bearer = if code == "once" { "demo" } else { code };
+                    expected_bearer = if code == "once" { "fixture" } else { code };
                     if code == "once" {
                         assert_eq!(v["state"], params["state"]);
                         let hash = Sha256::digest(v["verifier"].as_str().unwrap().as_bytes());
@@ -270,6 +321,13 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
                             params["challenge"]
                         );
                     }
+                }
+                "POST /api/v1/live/chunk" => {
+                    let (mode, last, ms) = chunks.next().unwrap();
+                    for (name, value) in [("mode", mode), ("final", last), ("duration_ms", ms)] {
+                        assert!(body.contains(&format!("name=\"{name}\"\r\n\r\n{value}\r\n")));
+                    }
+                    assert!(body.contains("name=\"file\"; filename=\"") && body.contains("RIFF"));
                 }
                 "POST /api/v1/transcribe" if status == 202 => {
                     assert!(
@@ -324,7 +382,7 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
                 assert!(error.to_string().contains(expected));
             }
             let saved = login.finish(&code, |value| async move {
-                assert_eq!(value, "3y_tok_demo");
+                assert_eq!(value, "3y_tok_fixture");
                 Ok(())
             }).await?;
             let hosted = Hosted::new(saved)?.with_home(home.path());
@@ -353,6 +411,30 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
             assert_eq!(ledger.entries[1].balance_after, 17);
             let (notice, queued) = std::sync::mpsc::channel();
             let hosted = hosted.with_job_notice(notice);
+            let clip = || wav::sample(16_000,1,16_000);
+            assert!(hosted.live_chunk("empty.wav", vec![], false,true,None).await.is_err());
+            assert!(hosted.live_chunk("large.wav", vec![0;LIVE_LIMIT+1], false,true,None).await.is_err());
+            assert_eq!(hosted.live_chunk("live.wav", clip(), false,false,None).await?["text"], "");
+            assert_eq!(hosted.live_chunk("live.wav", clip(), true,true,Some(999)).await?["balance_credits"], 11);
+            let local = LocalService::loopback()?;
+            assert_eq!(dictate_audio(Some(&hosted),&local,clip()).await?, "שלום");
+            assert!(dictate_audio(Some(&hosted),&local,clip()).await.unwrap_err().to_string().contains("503"));
+            let live_err = || hosted.live_chunk("live.wav", clip(), false, true, None);
+            assert!(matches!(
+                live_err().await.unwrap_err().downcast::<PaidIssue>().unwrap(),
+                PaidIssue::Credits
+            ));
+            assert!(matches!(
+                live_err().await.unwrap_err().downcast::<PaidIssue>().unwrap(),
+                PaidIssue::AudioLimit(15)
+            ));
+            let offline = live_err().await.unwrap_err().downcast::<PaidIssue>().unwrap();
+            assert!(matches!(offline, PaidIssue::Offline { refunded: false }));
+            assert!(offline.to_string().contains("No credits were charged"));
+            let paused = live_err().await.unwrap_err().downcast::<PaidIssue>().unwrap();
+            assert!(matches!(paused, PaidIssue::Paused));
+            assert!(paused.to_string().contains("No credits were charged"));
+            assert!(live_err().await.is_err_and(|e| e.is::<SessionExpired>()));
             assert_eq!(
                 hosted
                     .transcribe("sample.wav", wav::sample(48_000, 1, 48_000), false, false)
@@ -700,6 +782,104 @@ fn zip_review_against_worker() -> Result<()> {
         }
         ensure!(owner.credits().await?.1 == 150);
         owner.revoke().await?;
+        Ok(())
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+#[ignore = "requires Node 22.13+ and the broker checkout"]
+fn tui_login_stub_browser_and_mock_keyring_against_worker() -> Result<()> {
+    run_worker("native-test.mjs", "tui-login", async {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        let home = tempfile::tempdir()?;
+        let store = Arc::new(keyring::Entry::new_with_credential(
+            Box::<keyring::mock::MockCredential>::default(),
+        ));
+        // Failing browser launcher in TUI mode (print_link=false) fails cleanly.
+        let err = match desktop::open_login_with("cli", false, |_| bail!("no browser")).await {
+            Ok(_) => bail!("expected browser launch error"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("Could not open the browser"));
+        assert!(matches!(store.get_password(), Err(keyring::Error::NoEntry)));
+
+        // Cancel before exchange: drop BrowserReturn without touching keyring.
+        let drive_stub = |url: &str| -> Result<()> {
+            let start = url.to_owned();
+            tokio::spawn(async move {
+                let Ok(client) = http() else { return };
+                let Ok(resp) = execute(client.get(&start)).await else {
+                    return;
+                };
+                let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                    return;
+                };
+                let Ok(parsed) = Url::parse(loc) else { return };
+                let Some(port) = parsed.port() else { return };
+                let target = format!(
+                    "{}?{}",
+                    parsed.path(),
+                    parsed.query().unwrap_or_default()
+                );
+                if let Ok(mut s) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    let _ = s
+                        .write_all(format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+                        .await;
+                }
+            });
+            Ok(())
+        };
+        let cancelled = desktop::open_login_with("cli", false, drive_stub).await?;
+        drop(cancelled);
+        assert!(matches!(store.get_password(), Err(keyring::Error::NoEntry)));
+
+        // Accepted browser return writes to isolated MockCredential and works against Worker.
+        let accepted = desktop::open_login_with("cli", false, drive_stub).await?;
+        let token = accepted.finish_into(store.clone()).await?;
+        assert_eq!(store.get_password()?, token);
+        let hosted = Hosted::new(token)?.with_home(home.path());
+        assert_eq!(hosted.credits().await?, ("Fixture".into(), 0));
+        hosted.revoke().await?;
+        assert!(hosted.credits().await.is_err());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Node 22.13+ and the broker checkout"]
+fn links_submissions_inbox_and_model_against_worker() -> Result<()> {
+    paid_worker("inbox", async {
+        let home = tempfile::tempdir()?;
+        let user = fixture_account(home.path()).await?;
+        let receipt = user
+            .submit_link("https://example.org/shiur.mp3", "Sample link")
+            .await?;
+        assert!(!receipt.is_empty());
+        let subs = user.submissions().await?;
+        assert!(
+            subs.iter()
+                .any(|s| s.kind == "link" && s.status == "review" && s.submission_id.starts_with("lnk_"))
+        );
+        // Duplicate link is rejected cleanly.
+        assert!(
+            user.submit_link("https://example.org/shiur.mp3", "Duplicate")
+                .await
+                .is_err()
+        );
+        let box1 = user.notifications().await?;
+        user.mark_notifications_read(None).await?;
+        let box2 = user.notifications().await?;
+        assert!(box2.unread_count <= box1.unread_count);
+        assert_eq!(box2.unread_count, 0);
+        // latest_model returns signed metadata when staged or a clean error when absent;
+        // if present, Debug formatting must redact download_url.
+        if let Ok(model) = user.latest_model().await {
+            let dbg = format!("{model:?}");
+            assert!(dbg.contains("<redacted>") && !dbg.contains(&model.download_url));
+        }
+        user.revoke().await?;
         Ok(())
     })
 }

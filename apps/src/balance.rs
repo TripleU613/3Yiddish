@@ -44,7 +44,12 @@ impl Balance {
     pub(super) fn expired(&mut self, u: &AppWindow) -> bool {
         self.show(u, None);
         // Never replace a draft, contribution form or unrelated dialog.
-        if matches!(u.get_panel().as_str(), "Credits" | "JTech Forums") {
+        if matches!(
+            u.get_panel().as_str(),
+            "" | "Account" | "Credits" | "JTech Forums" | "Devices" | "Hosted privacy"
+                | "Notifications" | "My submissions"
+        ) && u.get_answer().is_empty()
+        {
             panel(
                 u,
                 "JTech Forums",
@@ -104,7 +109,7 @@ impl State {
             report(u, self.apply(u, result));
             return;
         }
-        let active = u.get_service() == "Hosted" && u.get_mode() != "Chat";
+        let active = u.get_service() == "Hosted";
         let watch = &mut self.balance;
         if watch.hosted != active {
             watch.hosted = active;

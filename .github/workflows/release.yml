@@ -1,4 +1,6 @@
-# Manual run on tag vX.Y.Z → one raw binary per platform + SHA256SUMS + installers on a GitHub release.
+# Manual run on tag vX.Y.Z → unified GitHub release with CLI+TUI binaries, desktop GUI packages,
+# SHA256SUMS, and installers. Signed Android APK (`3yiddish-app-android.apk`) is produced separately
+# by `android-release.yml` on the same `vX.Y.Z` tag and attached to this release after approval.
 # `3yiddish update` and the installers read exactly these asset names.
 # Windows and Linux x86_64 also get a graphics-card build (`-vulkan`) beside the regular one.
 # A manual run (workflow_dispatch) on a branch builds everything and tries the installers, but
@@ -50,7 +52,7 @@ jobs:
           glslc --version
       - if: matrix.vulkan && runner.os == 'Linux' && matrix.target == 'aarch64-unknown-linux-gnu'
         id: vulkan-arm64
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /opt/vulkan-arm64
           key: vulkan-arm64-${{ env.VULKAN_SDK_VERSION }}-v1
@@ -83,7 +85,7 @@ jobs:
       # Windows: LunarG's installer, checked against a pinned SHA-256 and cached once installed.
       - if: matrix.vulkan && runner.os == 'Windows'
         id: vulkan-sdk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: C:\VulkanSDK
           key: vulkan-sdk-windows-${{ env.VULKAN_SDK_VERSION }}
@@ -189,6 +191,114 @@ jobs:
         with:
           name: bin-${{ matrix.target }}${{ matrix.suffix }}
           path: dist/*
+  # Package the Slint desktop GUI alongside each matching CLI+TUI companion built above.
+  desktop:
+    needs: [version, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, kind: appimage, arch: x86_64, ait_sha: 46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, kind: appimage, arch: aarch64, ait_sha: 04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96 }
+          - { os: macos-15, target: aarch64-apple-darwin, kind: macos-zip, arch: aarch64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, kind: macos-zip, arch: x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, kind: win-zip, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version matches tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          test "v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" = "${GITHUB_REF_NAME}"
+          test "v$(grep -m1 '^version' apps/Cargo.toml | cut -d'"' -f2)" = "${GITHUB_REF_NAME}"
+          test "v$(grep -m1 '^version' crates/client/Cargo.toml | cut -d'"' -f2)" = "${GITHUB_REF_NAME}"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config librsvg2-bin file desktop-file-utils
+      - run: rustup toolchain install 1.98.0 --profile minimal && rustup default 1.98.0
+      - name: Build Slint desktop app
+        run: cargo build --release --locked --manifest-path apps/Cargo.toml --bin 3yiddish
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-${{ matrix.target }}
+          path: cli
+      - if: matrix.kind == 'appimage'
+        name: Package Linux AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          newest=$(objdump -T apps/target/release/3yiddish | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)
+          echo "GUI newest GLIBC: ${newest:-none}"
+          if [ -n "${newest:-}" ]; then
+            [ "$(printf '%s\nGLIBC_2.35\n' "$newest" | sort -V | tail -1)" = GLIBC_2.35 ]
+          fi
+          rm -rf AppDir dist && mkdir -p AppDir/usr/bin AppDir/usr/share/licenses/3yiddish dist
+          cp apps/target/release/3yiddish AppDir/usr/bin/3yiddish
+          cp "cli/3yiddish-${{ matrix.target }}" AppDir/usr/bin/3yiddish-cli
+          chmod 755 AppDir/usr/bin/3yiddish AppDir/usr/bin/3yiddish-cli
+          cp LICENSE NOTICE AppDir/usr/share/licenses/3yiddish/
+          if compgen -G 'licenses/*.txt' >/dev/null; then
+            cp licenses/*.txt AppDir/usr/share/licenses/3yiddish/
+          fi
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/3yiddish" "$@"
+          EOF
+          chmod 755 AppDir/AppRun
+          cat > AppDir/3yiddish.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=3Yiddish
+          Comment=Yiddish speech-to-text, live captions and translation
+          Exec=3yiddish
+          Icon=3yiddish
+          Categories=AudioVideo;Audio;
+          Terminal=false
+          EOF
+          rsvg-convert -w 256 -h 256 apps/ui/icons/launcher.svg -o AppDir/3yiddish.png
+          ait="$RUNNER_TEMP/appimagetool-${{ matrix.arch }}.AppImage"
+          curl -fsSL --retry 3 -o "$ait" "https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-${{ matrix.arch }}.AppImage"
+          printf '%s  %s\n' '${{ matrix.ait_sha }}' "$ait" | sha256sum -c -
+          chmod 755 "$ait"
+          out="dist/3yiddish-app-linux-${{ matrix.arch }}.AppImage"
+          ARCH="${{ matrix.arch }}" "$ait" --appimage-extract-and-run --no-appstream AppDir "$out"
+          chmod 755 "$out"
+          size=$(wc -c < "$out")
+          test "$size" -gt 0 -a "$size" -le 536870912
+          ls -lh "$out"
+      - if: matrix.kind == 'macos-zip'
+        name: Package macOS portable app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf stage dist && mkdir -p stage dist
+          cp apps/target/release/3yiddish stage/3yiddish
+          cp "cli/3yiddish-${{ matrix.target }}" stage/3yiddish-cli
+          chmod 755 stage/3yiddish stage/3yiddish-cli
+          PYTHONPATH=apps python3 -c "from pathlib import Path; from macos.bundle import build; print(build(Path('stage'), with_engine=True))"
+          out="dist/3yiddish-app-macos-${{ matrix.arch }}.zip"
+          ditto -c -k --keepParent stage/3Yiddish.app "$out"
+          ls -lh "$out"
+      - if: matrix.kind == 'win-zip'
+        name: Package Windows portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path stage) { Remove-Item -Recurse -Force stage }
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          New-Item -ItemType Directory -Force stage/3Yiddish/licenses, dist | Out-Null
+          Copy-Item apps/target/release/3yiddish.exe stage/3Yiddish/3yiddish.exe
+          Copy-Item "cli/3yiddish-${{ matrix.target }}.exe" stage/3Yiddish/3yiddish-cli.exe
+          Copy-Item LICENSE, NOTICE stage/3Yiddish/
+          if (Test-Path licenses/*.txt) { Copy-Item licenses/*.txt stage/3Yiddish/licenses/ }
+          Compress-Archive -Path stage/3Yiddish -DestinationPath dist/3yiddish-app-windows-x86_64.zip -Force
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-${{ matrix.kind }}-${{ matrix.arch }}
+          path: dist/*
   # Run the real installers against the freshly built files (served from this machine), so a
   # broken installer or a build that does not start stops the release.
   installers:
@@ -206,6 +316,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
+          pattern: bin-*
           path: dist
           merge-multiple: true
       - shell: bash
@@ -255,7 +366,7 @@ jobs:
           Try-Install forced gpu $gpuResult
           Stop-Process $server
   release:
-    needs: [build, installers]
+    needs: [build, desktop, installers]
     # Only a tag publishes; a manual run on a branch stops after the checks above.
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest

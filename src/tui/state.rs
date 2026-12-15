@@ -101,6 +101,8 @@ pub(super) struct Screen {
     pub(super) notice: String,
     pub(super) playback: Option<crate::audio::Playback>,
     pub(super) recording: Option<crate::audio::Recorder>,
+    pub(super) dictating: bool,
+    pub(super) live_host: Option<hub::LiveHost>,
     pub(super) recording_path: Option<PathBuf>,
     /// Active continuous Live transcription session, if turned on.
     pub(super) live: Option<live::LiveSession>,

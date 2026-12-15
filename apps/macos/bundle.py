@@ -19,7 +19,7 @@ def metadata():
     return plistlib.loads(raw)
 
 
-def build(out):
+def build(out, *, with_engine=True):
     if sys.platform != "darwin":
         raise RuntimeError("The development bundle needs macOS and Xcode command line tools")
     info = metadata()
@@ -31,7 +31,7 @@ def build(out):
     resources.mkdir(exist_ok=True)
     gui = binary / info["CFBundleExecutable"]
     helper = binary / "3yiddish-cli"
-    for path in (gui, helper):
+    for path in ((gui, helper) if with_engine else (gui,)):
         # Replace the inode so rebuilding works while the old GUI is running.
         temporary = path.with_name(f"{path.name}.{os.getpid()}.new")
         shutil.copyfile(out / path.name, temporary)
@@ -41,7 +41,7 @@ def build(out):
     plist.write_bytes(plistlib.dumps(info))
     subprocess.run(["plutil", "-lint", plist], check=True)
     shutil.copyfile(HERE / info["CFBundleIconFile"], resources / info["CFBundleIconFile"])
-    for path in (helper, app):
+    for path in ((helper, app) if with_engine else (app,)):
         subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", path], check=True)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
     return app

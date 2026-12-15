@@ -1,4 +1,4 @@
-"""Build the GUI and its matching local CLI side by side. No network service is started."""
+"""Build the GUI and optionally its matching local CLI side by side. No network service is started."""
 import argparse
 import json
 import os
@@ -12,12 +12,17 @@ apps = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
 parser.add_argument("--vulkan", action="store_true", help="Enable Vulkan in the CLI companion")
 parser.add_argument("--target", help="Rust target triple for both binaries")
+parser.add_argument("--with-engine", action="store_true", help="Include the local CLI companion")
+parser.add_argument("--debug", action="store_true", help="Build faster, unoptimized development binaries")
 args = parser.parse_args()
+with_engine = args.with_engine or args.vulkan
 
 
 def build(root, features, staging):
     command = ["cargo", "build", "--locked", "--bin", "3yiddish",
                "--message-format=json-render-diagnostics"]
+    if not args.debug:
+        command.append("--release")
     if args.target:
         command.extend(["--target", args.target])
     if features:
@@ -45,16 +50,20 @@ def build(root, features, staging):
     raise RuntimeError("Missing 3yiddish binary")
 
 
-out = apps / "target" / "desktop" / (args.target or "native")
+out = apps / "target" / "desktop"
+# Never pick up an old companion from a previous full installation.
+if not with_engine:
+    out /= "hosted"
+out /= args.target or "native"
 out.mkdir(parents=True, exist_ok=True)
 # Both crates emit "3yiddish". With a shared Cargo target directory the
 # second build can replace the first executable, so stage it immediately.
 with tempfile.TemporaryDirectory(dir=out, prefix=".stage-") as staging:
     binaries = []
-    for root, name, features in [
-        (apps.parent, "3yiddish-cli", "vulkan" if args.vulkan else ""),
-        (apps, "3yiddish", ""),
-    ]:
+    targets = [(apps, "3yiddish", "")]
+    if with_engine:
+        targets.insert(0, (apps.parent, "3yiddish-cli", "vulkan" if args.vulkan else ""))
+    for root, name, features in targets:
         binary = build(root, features, staging)
         staged = Path(staging) / (name + binary.suffix)
         shutil.copy2(binary, staged)
@@ -63,6 +72,6 @@ with tempfile.TemporaryDirectory(dir=out, prefix=".stage-") as staging:
         staged.replace(out / staged.name)
 if sys.platform == "darwin" and (not args.target or args.target.endswith("-apple-darwin")):
     from macos.bundle import build as build_bundle
-    print(build_bundle(out))
+    print(build_bundle(out, with_engine=with_engine))
 else:
     print(out)
