@@ -34,8 +34,22 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq age
           rustup toolchain install 1.98.0 --profile minimal --target aarch64-linux-android,x86_64-linux-android
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;30.0.16248370"
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          missing=()
+          [ -f "$ANDROID_HOME/platforms/android-35/android.jar" ] || missing+=("platforms;android-35")
+          [ -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ] || missing+=("build-tools;35.0.0")
+          [ -d "$ANDROID_HOME/ndk/30.0.16248370" ] || missing+=("ndk;30.0.16248370")
+          if (( ${#missing[@]} )); then
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$sdkmanager" ]; then
+              sdkmanager=$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -perm -u+x -print -quit 2>/dev/null || true)
+            fi
+            test -x "$sdkmanager" || { echo "sdkmanager not found under $ANDROID_HOME" >&2; exit 1; }
+            yes | "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+            "$sdkmanager" --sdk_root="$ANDROID_HOME" "${missing[@]}"
+          fi
           cargo install cargo-ndk --version 4.1.2 --locked
       - name: Build universal APK
         run: bash apps/android/build.sh --release "$GITHUB_REF_NAME"

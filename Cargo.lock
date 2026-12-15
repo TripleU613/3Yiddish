@@ -4722,7 +4722,7 @@ dependencies = [
 
 [[package]]
 name = "three-yiddish"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4772,7 +4772,7 @@ dependencies = [
 
 [[package]]
 name = "three-yiddish-client"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "chrono",
