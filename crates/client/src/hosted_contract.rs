@@ -786,6 +786,104 @@ fn zip_review_against_worker() -> Result<()> {
     })
 }
 
+#[cfg(not(target_os = "android"))]
+#[test]
+#[ignore = "requires Node 22.13+ and the broker checkout"]
+fn tui_login_stub_browser_and_mock_keyring_against_worker() -> Result<()> {
+    run_worker("native-test.mjs", "tui-login", async {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        let home = tempfile::tempdir()?;
+        let store = Arc::new(keyring::Entry::new_with_credential(
+            Box::<keyring::mock::MockCredential>::default(),
+        ));
+        // Failing browser launcher in TUI mode (print_link=false) fails cleanly.
+        let err = match desktop::open_login_with("cli", false, |_| bail!("no browser")).await {
+            Ok(_) => bail!("expected browser launch error"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("Could not open the browser"));
+        assert!(matches!(store.get_password(), Err(keyring::Error::NoEntry)));
+
+        // Cancel before exchange: drop BrowserReturn without touching keyring.
+        let drive_stub = |url: &str| -> Result<()> {
+            let start = url.to_owned();
+            tokio::spawn(async move {
+                let Ok(client) = http() else { return };
+                let Ok(resp) = execute(client.get(&start)).await else {
+                    return;
+                };
+                let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                    return;
+                };
+                let Ok(parsed) = Url::parse(loc) else { return };
+                let Some(port) = parsed.port() else { return };
+                let target = format!(
+                    "{}?{}",
+                    parsed.path(),
+                    parsed.query().unwrap_or_default()
+                );
+                if let Ok(mut s) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    let _ = s
+                        .write_all(format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+                        .await;
+                }
+            });
+            Ok(())
+        };
+        let cancelled = desktop::open_login_with("cli", false, drive_stub).await?;
+        drop(cancelled);
+        assert!(matches!(store.get_password(), Err(keyring::Error::NoEntry)));
+
+        // Accepted browser return writes to isolated MockCredential and works against Worker.
+        let accepted = desktop::open_login_with("cli", false, drive_stub).await?;
+        let token = accepted.finish_into(store.clone()).await?;
+        assert_eq!(store.get_password()?, token);
+        let hosted = Hosted::new(token)?.with_home(home.path());
+        assert_eq!(hosted.credits().await?, ("Fixture".into(), 0));
+        hosted.revoke().await?;
+        assert!(hosted.credits().await.is_err());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Node 22.13+ and the broker checkout"]
+fn links_submissions_inbox_and_model_against_worker() -> Result<()> {
+    paid_worker("inbox", async {
+        let home = tempfile::tempdir()?;
+        let user = fixture_account(home.path()).await?;
+        let receipt = user
+            .submit_link("https://example.org/shiur.mp3", "Sample link")
+            .await?;
+        assert!(!receipt.is_empty());
+        let subs = user.submissions().await?;
+        assert!(
+            subs.iter()
+                .any(|s| s.kind == "link" && s.status == "review" && s.submission_id.starts_with("lnk_"))
+        );
+        // Duplicate link is rejected cleanly.
+        assert!(
+            user.submit_link("https://example.org/shiur.mp3", "Duplicate")
+                .await
+                .is_err()
+        );
+        let box1 = user.notifications().await?;
+        user.mark_notifications_read(None).await?;
+        let box2 = user.notifications().await?;
+        assert!(box2.unread_count <= box1.unread_count);
+        assert_eq!(box2.unread_count, 0);
+        // latest_model returns signed metadata when staged or a clean error when absent;
+        // if present, Debug formatting must redact download_url.
+        if let Ok(model) = user.latest_model().await {
+            let dbg = format!("{model:?}");
+            assert!(dbg.contains("<redacted>") && !dbg.contains(&model.download_url));
+        }
+        user.revoke().await?;
+        Ok(())
+    })
+}
+
 async fn fixture_account(home: &Path) -> Result<Hosted> {
     let callback = "http://127.0.0.1:49152/callback";
     let flow = Login::new("desktop")?;

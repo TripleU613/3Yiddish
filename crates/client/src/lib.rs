@@ -1248,21 +1248,32 @@ pub mod desktop {
         code: String,
     }
 
+    fn save_entry(store: &keyring::Entry, token: &str) -> Result<()> {
+        store.set_password(token)?;
+        ensure!(
+            store.get_password()? == token,
+            "Could not verify saved login"
+        );
+        Ok(())
+    }
     impl BrowserReturn {
         pub async fn finish(self) -> Result<String> {
             let label = self.flow.platform;
             self.flow
                 .finish(&self.code, move |token| async move {
-                    tokio::task::spawn_blocking(move || {
-                        let store = entry(label)?;
-                        store.set_password(&token)?;
-                        ensure!(
-                            store.get_password()? == token,
-                            "Could not verify saved login"
-                        );
-                        Ok(())
-                    })
-                    .await?
+                    tokio::task::spawn_blocking(move || save_entry(&entry(label)?, &token)).await?
+                })
+                .await
+        }
+        #[cfg(test)]
+        pub(crate) async fn finish_into(
+            self,
+            store: std::sync::Arc<keyring::Entry>,
+        ) -> Result<String> {
+            self.flow
+                .finish(&self.code, move |token| {
+                    let store = store.clone();
+                    async move { save_entry(&store, &token) }
                 })
                 .await
         }
@@ -1276,11 +1287,21 @@ pub mod desktop {
         open_login("cli", false).await
     }
     async fn open_login(label: &'static str, print_link: bool) -> Result<BrowserReturn> {
+        open_login_with(label, print_link, |url| {
+            webbrowser::open(url).map_err(anyhow::Error::from)
+        })
+        .await
+    }
+    pub(crate) async fn open_login_with(
+        label: &'static str,
+        print_link: bool,
+        launch_browser: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<BrowserReturn> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let callback = format!("http://{}/callback", listener.local_addr()?);
         let flow = Login::new(label)?;
         let url = flow.url(&callback);
-        if webbrowser::open(&url).is_err() {
+        if launch_browser(&url).is_err() {
             if print_link {
                 eprintln!("Open the JTech Forums login link in a browser on this device\n{url}");
             } else {

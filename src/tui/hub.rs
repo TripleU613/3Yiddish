@@ -43,6 +43,7 @@ pub(super) enum Action {
     Correct,
     Archive,
     Note,
+    #[cfg(not(target_os = "android"))]
     Upload,
     SubmitLink,
     SendLink,
@@ -114,6 +115,7 @@ impl Drop for Hub {
 enum Reply {
     Audio(Vec<u8>),
     SignedOut,
+    #[cfg(not(target_os = "android"))]
     LocalLogout,
     UnknownBalance,
     Balance(String, i64),
@@ -121,6 +123,7 @@ enum Reply {
     Devices(Vec<client::devices::Device>),
     #[cfg(not(target_os = "android"))]
     LoginReturn(client::desktop::BrowserReturn),
+    #[cfg(not(target_os = "android"))]
     Archive(client::Archive),
     Clip(client::Clip),
     Message(String),
@@ -302,6 +305,7 @@ impl Hub {
     }
     fn apply(&mut self, reply: Reply, visible: bool) -> Result<()> {
         match reply {
+            #[cfg(not(target_os = "android"))]
             Reply::LocalLogout => {
                 self.apply(Reply::SignedOut, false)?;
                 self.panel = Some(Panel::info(
@@ -360,6 +364,7 @@ impl Hub {
                     false,
                 );
             }
+            #[cfg(not(target_os = "android"))]
             Reply::Archive(file) => {
                 let detail = format!(
                     "{} · {} bytes\nAdd an optional note for the reviewer.",
@@ -606,6 +611,7 @@ impl Hub {
                     true,
                 );
             }
+            #[cfg(not(target_os = "android"))]
             Upload => {
                 client::check_archive_note(&value)?;
                 let file = self.archive.take().context("Select the archive again")?;
