@@ -27,12 +27,15 @@ from typing import Any
 
 from handler import (
     MAX_AUDIO_BYTES,
-    MAX_TRANSLATE_CHARS,
+    MAX_TRANSLATE_CHARS as _HANDLER_MAX_TRANSLATE_CHARS,
     PersistentWorker,
     ValidationError,
     _normalize_words,
     _safe_audio_suffix,
 )
+
+MAX_TRANSLATE_CHARS = min(4096, _HANDLER_MAX_TRANSLATE_CHARS)
+INFER_TIMEOUT_SEC = float(os.environ.get("INFER_TIMEOUT_SEC", "90"))
 
 
 class StalePreviewError(Exception):
@@ -114,7 +117,11 @@ def _wav_is_silent_live(data: bytes) -> tuple[bool, int]:
             pcm_size = min(csz, n - body_start)
             break
         pos = body_start + csz + (csz & 1)
-    if audio_fmt != 1 or channels != 1 or bits != 16 or sample_rate <= 0 or pcm_start < 0 or pcm_size < 2:
+    if audio_fmt <= 0 or channels <= 0 or bits <= 0 or sample_rate <= 0 or pcm_start < 0:
+        return False, 0
+    if pcm_size == 0 or (audio_fmt == 1 and channels == 1 and bits == 16 and pcm_size < 2):
+        return True, 0
+    if audio_fmt != 1 or channels != 1 or bits != 16:
         return False, 0
     n_samples = pcm_size // 2
     audio_ms = int((n_samples * 1000) / sample_rate)
@@ -173,17 +180,20 @@ class PodServer(ThreadingHTTPServer):
         worker: PersistentWorker,
         token: str,
         stale_preview_s: float = 1.2,
+        infer_timeout_s: float | None = None,
     ) -> None:
         super().__init__(addr, InferHandler)
         self.worker = worker
         self.token = token
         self.engine_name = "unknown"
         self.gate = _PriorityGate(stale_preview_s=stale_preview_s)
+        self.infer_timeout_s = INFER_TIMEOUT_SEC if infer_timeout_s is None else infer_timeout_s
 
 
 class InferHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
+    timeout = 30
     server: PodServer  # type: ignore[assignment]
 
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -196,17 +206,33 @@ class InferHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if status >= 400:
+            self.close_connection = True
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
-    def _authorized(self) -> bool:
-        auth = self.headers.get("Authorization", "")
-        if not auth.startswith("Bearer "):
+    def _check_auth(self) -> bool:
+        try:
+            auth = self.headers.get("Authorization", "")
+            if not isinstance(auth, str) or not auth.startswith("Bearer "):
+                return False
+            provided = auth[7:].strip().encode("utf-8")
+            expected = self.server.token.encode("utf-8")
+            if not expected:
+                return False
+            return hmac.compare_digest(provided, expected)
+        except Exception:  # noqa: BLE001
             return False
-        return hmac.compare_digest(auth[7:].strip(), self.server.token)
+
+    def _worker_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(self.server.worker, PersistentWorker):
+            return self.server.worker.request(payload, timeout_s=self.server.infer_timeout_s)
+        return self.server.worker.request(payload)
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/health":
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
             busy, queued = self.server.gate.stats()
             self._send_json(
                 200,
@@ -222,10 +248,11 @@ class InferHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/v1/infer":
+        path = self.path.split("?", 1)[0]
+        if path != "/v1/infer":
             self._send_json(404, {"error": "Not found"})
             return
-        if not self._authorized():
+        if not self._check_auth():
             self._send_json(403, {"error": "Forbidden"})
             return
 
@@ -262,7 +289,7 @@ class InferHandler(BaseHTTPRequestHandler):
                     raise ValidationError("Invalid text length")
                 self.server.gate.acquire(priority=0)
                 try:
-                    resp = self.server.worker.request(
+                    resp = self._worker_request(
                         {"mode": "translate", "direction": direction, "text": trimmed}
                     )
                 finally:
@@ -298,7 +325,7 @@ class InferHandler(BaseHTTPRequestHandler):
             tmp_audio: Path | None = None
             try:
                 tmp_audio = _write_ram_scratch(body, suffix)
-                resp = self.server.worker.request({"mode": mode, "audio_path": str(tmp_audio)})
+                resp = self._worker_request({"mode": mode, "audio_path": str(tmp_audio)})
                 out = {
                     "text": str(resp.get("text", "")),
                     "audio_ms": int(resp.get("audio_ms", 0)),
@@ -325,6 +352,25 @@ class InferHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001
             took_ms = int((time.monotonic() - t0) * 1000)
+            msg = str(exc)
+            lower = msg.lower()
+            if any(
+                needle in lower
+                for needle in (
+                    "cannot decode",
+                    "invalid audio",
+                    "unsupported audio",
+                    "empty audio",
+                    "prompt exceeds max context length",
+                )
+            ):
+                print(
+                    f"[pod] bad_input {type(exc).__name__} took_ms={took_ms}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._send_json(400, {"error": msg})
+                return
             print(
                 f"[pod] error {type(exc).__name__} took_ms={took_ms}",
                 file=sys.stderr,
@@ -336,14 +382,14 @@ class InferHandler(BaseHTTPRequestHandler):
 def main() -> None:
     token = _load_token()
     port = int(os.environ.get("PORT", "8000"))
-    worker = PersistentWorker(startup_timeout_s=180.0)
+    worker = PersistentWorker(startup_timeout_s=180.0, infer_timeout_s=INFER_TIMEOUT_SEC)
     print("[pod] pre-loading 3yiddish v4 model into GPU VRAM...", file=sys.stderr, flush=True)
     t0 = time.monotonic()
     health = worker.request({"mode": "health"})
     load_s = round(time.monotonic() - t0, 2)
     engine_name = str(health.get("engine", "unknown"))
     print(f"[pod] READY engine={engine_name} load_s={load_s} port={port}", file=sys.stderr, flush=True)
-    srv = PodServer(("0.0.0.0", port), worker, token)
+    srv = PodServer(("0.0.0.0", port), worker, token, infer_timeout_s=INFER_TIMEOUT_SEC)
     srv.engine_name = engine_name
     try:
         srv.serve_forever()

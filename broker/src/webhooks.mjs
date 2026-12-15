@@ -73,20 +73,23 @@ export async function dispatchAdminWebhook(env, sql, event, data, nowSec) {
   const isSlack = /^https:\/\/hooks\.slack\.com\/services\//i.test(url);
 
   let payload;
+  const safeSummary = String(summary).replaceAll("```", "'''");
   if (isDiscord) {
+    const safeJson = JSON.stringify(data || {}, null, 2).replaceAll("```", "'''").slice(0, 1800);
     payload = {
-      content: summary,
+      content: safeSummary,
       embeds: [
         {
           title: `3Yiddish · ${event}`,
-          description: "```json\n" + JSON.stringify(data || {}, null, 2).slice(0, 1800) + "\n```",
+          description: "```json\n" + safeJson + "\n```",
           timestamp: new Date(Number(ts) * 1000).toISOString(),
         },
       ],
     };
   } else if (isSlack) {
+    const safeJson = JSON.stringify(data || {}).replaceAll("```", "'''").slice(0, 1800);
     payload = {
-      text: `${summary}\n\`\`\`${JSON.stringify(data || {}).slice(0, 1800)}\`\`\``,
+      text: `${safeSummary}\n\`\`\`${safeJson}\`\`\``,
     };
   } else {
     payload = {
@@ -115,17 +118,37 @@ export async function dispatchAdminWebhook(env, sql, event, data, nowSec) {
     return { sent: true, status: Number(res?.status || 200) };
   }
 
-  try {
-    const resp = await fetch(url, {
-      method: "POST",
-      headers,
-      body,
-      signal: AbortSignal.timeout(5000),
-    });
-    return { sent: resp.ok, status: resp.status };
-  } catch (err) {
-    return { sent: false, status: 0, error: String(err?.message || "fetch_failed").slice(0, 120) };
+  let lastStatus = 0;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await new Promise(r => setTimeout(r, 300));
+    }
+    lastErr = null;
+    try {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.timeout(5000),
+      });
+      lastStatus = resp.status;
+      if (resp.ok) {
+        return { sent: true, status: resp.status };
+      }
+      if (resp.status < 500) {
+        console.error("[webhook] delivery failed", event, resp.status);
+        return { sent: false, status: resp.status };
+      }
+    } catch (err) {
+      lastStatus = 0;
+      lastErr = String(err?.message || "fetch_failed").slice(0, 120);
+    }
   }
+  console.error("[webhook] delivery failed", event, lastStatus);
+  return lastErr
+    ? { sent: false, status: 0, error: lastErr }
+    : { sent: false, status: lastStatus };
 }
 
 export function enqueueAdminWebhook(ctx, env, sql, event, data, nowSec) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runpod Serverless queue worker for 3Yiddish Frontier v3 (single GGUF: stt, speech_en, translate).
+"""Runpod Serverless queue worker for 3Yiddish Frontier v4 (single GGUF: stt, speech_en, translate).
 
 Matches the frozen broker/worker.mjs dispatch & output contract:
 - translate (runsync):
@@ -27,7 +27,8 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
-MAX_TRANSLATE_CHARS = 20_000
+MAX_TRANSLATE_CHARS = 4096
+INFER_TIMEOUT_SEC = float(os.environ.get("INFER_TIMEOUT_SEC", "300"))
 MAX_R2_KEY_LEN = 512
 VALID_EXTS = {".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".mp4", ".webm", ".aac"}
 SAFE_R2_KEY_RE = re.compile(r"^ephemeral/[A-Za-z0-9._/-]{1,500}$")
@@ -35,6 +36,52 @@ SAFE_R2_KEY_RE = re.compile(r"^ephemeral/[A-Za-z0-9._/-]{1,500}$")
 
 class ValidationError(ValueError):
     """Raised when job input fails contract or safety validation."""
+
+
+def _cleanup_proc(proc: subprocess.Popen[str] | None) -> None:
+    """Terminate and reap a worker subprocess and close its stdio pipes."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:  # noqa: BLE001
+        pass
+    for pipe in (proc.stdin, proc.stdout):
+        if pipe is not None:
+            try:
+                if not pipe.closed:
+                    pipe.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _readline_with_timeout(stream: Any, timeout_s: float) -> str:
+    """Read one line from stream without blocking longer than timeout_s seconds."""
+    if timeout_s <= 0:
+        return stream.readline()
+
+    result: list[str] = []
+    errors: list[BaseException] = []
+
+    def _read() -> None:
+        try:
+            result.append(stream.readline())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=_read, daemon=True)
+    t.start()
+    t.join(timeout=timeout_s)
+    if t.is_alive():
+        raise TimeoutError("Inference timed out")
+    if errors:
+        raise errors[0]
+    return result[0] if result else ""
 
 
 class PersistentWorker:
@@ -45,6 +92,7 @@ class PersistentWorker:
         cmd: list[str] | None = None,
         env: dict[str, str] | None = None,
         startup_timeout_s: float = 120.0,
+        infer_timeout_s: float | None = None,
     ) -> None:
         if cmd is None:
             bin_path = os.environ.get("THREE_YIDDISH_BIN", "/usr/local/bin/3yiddish")
@@ -59,6 +107,7 @@ class PersistentWorker:
         if env:
             self._env.update(env)
         self._startup_timeout_s = startup_timeout_s
+        self._infer_timeout_s = INFER_TIMEOUT_SEC if infer_timeout_s is None else infer_timeout_s
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
 
@@ -77,62 +126,80 @@ class PersistentWorker:
             env=self._env,
         )
         assert proc.stdout is not None
-        ready_box: list[str] = []
-        err_box: list[BaseException] = []
+        try:
+            raw_line = _readline_with_timeout(proc.stdout, self._startup_timeout_s)
+        except TimeoutError as exc:
+            _cleanup_proc(proc)
+            raise RuntimeError("3yiddish worker-stdio timed out during model load") from exc
+        except BaseException as exc:  # noqa: BLE001
+            _cleanup_proc(proc)
+            raise RuntimeError(f"Failed waiting for worker readiness: {exc}") from exc
 
-        def _read_ready() -> None:
-            try:
-                ready_box.append(proc.stdout.readline())
-            except BaseException as exc:  # noqa: BLE001
-                err_box.append(exc)
-
-        t = threading.Thread(target=_read_ready, daemon=True)
-        t.start()
-        t.join(timeout=self._startup_timeout_s)
-        if t.is_alive():
-            proc.kill()
-            proc.wait(timeout=5)
-            raise RuntimeError("3yiddish worker-stdio timed out during model load")
-        if err_box:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise RuntimeError(f"Failed waiting for worker readiness: {err_box[0]}")
-        line = ready_box[0].strip() if ready_box else ""
+        line = raw_line.strip()
         if not line:
             rc = proc.poll()
+            _cleanup_proc(proc)
             raise RuntimeError(f"3yiddish worker-stdio exited during startup (rc={rc})")
         try:
             meta = json.loads(line)
         except json.JSONDecodeError as exc:
-            proc.kill()
+            _cleanup_proc(proc)
             raise RuntimeError(f"Invalid worker ready payload: {exc}") from exc
-        if not meta.get("ready"):
-            proc.kill()
+        if not isinstance(meta, dict) or not meta.get("ready"):
+            _cleanup_proc(proc)
             raise RuntimeError("Worker did not report ready=true")
         self._proc = proc
         return proc
 
-    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def request(
+        self, payload: dict[str, Any], timeout_s: float | None = None
+    ) -> dict[str, Any]:
         line_in = json.dumps(payload, ensure_ascii=False)
+        eff_timeout = self._infer_timeout_s if timeout_s is None else timeout_s
         with self._lock:
             proc = self._ensure_started()
             assert proc.stdin is not None and proc.stdout is not None
             try:
                 proc.stdin.write(line_in + "\n")
                 proc.stdin.flush()
-                raw = proc.stdout.readline()
+                raw = _readline_with_timeout(proc.stdout, eff_timeout)
             except BrokenPipeError:
-                self.close()
+                self._proc = None
+                _cleanup_proc(proc)
                 proc = self._ensure_started()
                 assert proc.stdin is not None and proc.stdout is not None
-                proc.stdin.write(line_in + "\n")
-                proc.stdin.flush()
-                raw = proc.stdout.readline()
+                try:
+                    proc.stdin.write(line_in + "\n")
+                    proc.stdin.flush()
+                    raw = _readline_with_timeout(proc.stdout, eff_timeout)
+                except TimeoutError as exc:
+                    self._proc = None
+                    _cleanup_proc(proc)
+                    raise RuntimeError("Inference timed out") from exc
+                except Exception:
+                    self._proc = None
+                    _cleanup_proc(proc)
+                    raise
+            except TimeoutError as exc:
+                self._proc = None
+                _cleanup_proc(proc)
+                raise RuntimeError("Inference timed out") from exc
+            except Exception:
+                self._proc = None
+                _cleanup_proc(proc)
+                raise
+
             if not raw:
                 rc = proc.poll()
-                self.close()
+                self._proc = None
+                _cleanup_proc(proc)
                 raise RuntimeError(f"3yiddish worker-stdio died mid-request (rc={rc})")
-            resp = json.loads(raw)
+            try:
+                resp = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                self._proc = None
+                _cleanup_proc(proc)
+                raise RuntimeError(f"Invalid worker response JSON: {exc}") from exc
             if not resp.get("ok"):
                 raise RuntimeError(str(resp.get("error") or "Worker returned failure"))
             return resp
@@ -145,12 +212,10 @@ class PersistentWorker:
         try:
             if proc.stdin and not proc.stdin.closed:
                 proc.stdin.close()
-            if proc.stdout and not proc.stdout.closed:
-                proc.stdout.close()
             proc.wait(timeout=3)
         except Exception:  # noqa: BLE001
-            proc.kill()
-            proc.wait(timeout=3)
+            pass
+        _cleanup_proc(proc)
 
 
 _WORKER_LOCK = threading.Lock()
@@ -325,7 +390,9 @@ def handle_job(
             raise ValidationError("text must be a string")
         trimmed = text.strip()
         if not trimmed or len(trimmed) > MAX_TRANSLATE_CHARS:
-            raise ValidationError("text length must be between 1 and 20000 characters")
+            raise ValidationError(
+                f"text length must be between 1 and {MAX_TRANSLATE_CHARS} characters"
+            )
         resp = eng.request({"mode": "translate", "direction": direction, "text": trimmed})
         return {"text": str(resp.get("text", ""))}
 

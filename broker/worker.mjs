@@ -230,51 +230,79 @@ async function dispatchToPod(env, payload) {
 
 async function dispatchToRunpod(env, payload) {
   if (typeof env.RUNPOD_DISPATCH === "function") {
-    return await env.RUNPOD_DISPATCH(payload);
+    try {
+      return await env.RUNPOD_DISPATCH(payload);
+    } catch {
+      return { unavailable: true, error: "network_error" };
+    }
   }
   if (!env.RUNPOD_ENDPOINT_ID || !env.RUNPOD_API_KEY) {
     return { unavailable: true };
   }
   const route = payload.sync ? "runsync" : "run";
-  const resp = await fetch(`https://api.runpod.ai/v2/${env.RUNPOD_ENDPOINT_ID}/${route}`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.RUNPOD_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ input: payload.input }),
-  });
-  if (!resp.ok) return { unavailable: true, status: resp.status };
-  return await resp.json();
+  try {
+    const resp = await fetch(`https://api.runpod.ai/v2/${env.RUNPOD_ENDPOINT_ID}/${route}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.RUNPOD_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ input: payload.input }),
+      signal: AbortSignal.timeout(25000),
+    });
+    if (!resp.ok) return { unavailable: true, status: resp.status };
+    return await resp.json();
+  } catch {
+    return { unavailable: true, error: "network_error" };
+  }
 }
 
 async function pollRunpodStatus(env, runpodJobId) {
   if (typeof env.RUNPOD_STATUS === "function") {
-    return await env.RUNPOD_STATUS(runpodJobId);
+    try {
+      return await env.RUNPOD_STATUS(runpodJobId);
+    } catch {
+      return null;
+    }
   }
   if (!env.RUNPOD_ENDPOINT_ID || !env.RUNPOD_API_KEY) return null;
-  const resp = await fetch(`https://api.runpod.ai/v2/${env.RUNPOD_ENDPOINT_ID}/status/${runpodJobId}`, {
-    headers: { Authorization: `Bearer ${env.RUNPOD_API_KEY}` },
-  });
-  if (!resp.ok) return null;
-  return await resp.json();
+  try {
+    const resp = await fetch(`https://api.runpod.ai/v2/${env.RUNPOD_ENDPOINT_ID}/status/${runpodJobId}`, {
+      headers: { Authorization: `Bearer ${env.RUNPOD_API_KEY}` },
+      signal: AbortSignal.timeout(25000),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
 }
 
 async function finalizeCompletedJob(env, sql, job, user, output, now, { rawAudioBytes = null, ctx = null } = {}) {
   const actualMs = Number(output?.audio_ms || (output?.duration ? output.duration * 1000 : 0) || job.duration_ms || 0);
-  const finalCredits =
+  const actualCredits =
     job.mode === "translate"
       ? job.credits_held
-      : Math.min(job.credits_held, estimateJobCredits(job.mode, { durationMs: actualMs }));
+      : estimateJobCredits(job.mode, { durationMs: actualMs });
+  const finalCredits = actualCredits;
 
-  const refund = job.credits_held - finalCredits;
-  if (refund > 0) {
+  const delta = job.credits_held - finalCredits;
+  if (delta > 0) {
     await recordLedgerMutation(env, sql, makeId, {
       userId: job.user_id,
-      delta: refund,
+      delta,
       reason: job.mode === "speech_en" ? "speech_en_refund" : "stt_refund",
       refId: job.job_id,
       nowSec: now,
+    });
+  } else if (delta < 0) {
+    await recordLedgerMutation(env, sql, makeId, {
+      userId: job.user_id,
+      delta,
+      reason: job.mode === "speech_en" ? "speech_en_settle" : "stt_settle",
+      refId: job.job_id,
+      nowSec: now,
+      requireNonNegative: false,
     });
   }
 
@@ -382,7 +410,17 @@ async function broker(request, env, ctx) {
     if (env.ASSETS && typeof env.ASSETS.fetch === "function" && (request.method === "GET" || request.method === "HEAD")) {
       const p = url.pathname;
       if (p.startsWith("/__")) return error(404, "Not found");
-      if (p === "/" || p === "/rankings" || p === "/rankings/" || p === "/benchmark" || p === "/benchmark/") {
+      if (
+        p === "/" ||
+        p === "/rankings" ||
+        p === "/rankings/" ||
+        p === "/benchmark" ||
+        p === "/benchmark/" ||
+        p === "/privacy" ||
+        p === "/privacy/" ||
+        p === "/terms" ||
+        p === "/terms/"
+      ) {
         return await env.ASSETS.fetch(new Request(`${origin}/index.html`, request));
       }
       const assetRes = await env.ASSETS.fetch(request);
@@ -534,14 +572,21 @@ async function broker(request, env, ctx) {
       return error(404, "Upload session not found or already closed.");
     }
     const clHeader = request.headers.get("content-length");
-    if (clHeader !== null && Number(clHeader) !== expectedLen) {
+    if (clHeader !== null && (!/^\d+$/.test(clHeader.trim()) || Number(clHeader) !== expectedLen)) {
       return error(400, "Content-Length mismatch.");
     }
-    const bodyBuf = await request.arrayBuffer();
-    if (bodyBuf.byteLength !== expectedLen) {
-      return error(400, "Uploaded byte length mismatch.");
+    if (expectedLen > 10 * 1024 * 1024 && request.body) {
+      if (clHeader === null) {
+        return error(400, "Content-Length header required.");
+      }
+      await env.R2_QUARANTINE.put(sub.r2_key, request.body, { httpMetadata: { contentType: "application/zip" } });
+    } else {
+      const bodyBuf = await request.arrayBuffer();
+      if (bodyBuf.byteLength !== expectedLen) {
+        return error(400, "Uploaded byte length mismatch.");
+      }
+      await env.R2_QUARANTINE.put(sub.r2_key, bodyBuf, { httpMetadata: { contentType: "application/zip" } });
     }
-    await env.R2_QUARANTINE.put(sub.r2_key, bodyBuf, { httpMetadata: { contentType: "application/zip" } });
     return new Response(null, { status: 200, headers });
   }
 
@@ -559,7 +604,7 @@ async function broker(request, env, ctx) {
       return error(400, "Invalid scan_status.");
     }
     const summary = JSON.stringify(body.summary || {}).slice(0, 8192);
-    const sub = await sql("SELECT submission_id FROM zip_submissions WHERE submission_id = ?", subId).first();
+    const sub = await sql("SELECT submission_id, r2_key FROM zip_submissions WHERE submission_id = ?", subId).first();
     if (!sub) return error(404, "Submission not found.");
     const nextStatus = scanStatus === "infected" || scanStatus === "rejected" ? "rejected" : undefined;
     if (nextStatus) {
@@ -570,6 +615,9 @@ async function broker(request, env, ctx) {
         now,
         subId
       ).run();
+      if (sub.r2_key && env.R2_QUARANTINE && typeof env.R2_QUARANTINE.delete === "function") {
+        await env.R2_QUARANTINE.delete(sub.r2_key).catch(() => {});
+      }
     } else {
       await sql(
         "UPDATE zip_submissions SET scan_status=?, scan_summary_json=?, updated_at=? WHERE submission_id=?",
@@ -625,7 +673,13 @@ async function broker(request, env, ctx) {
     ) {
       return invalid();
     }
-    const claims = new URLSearchParams(atob(sso));
+    let decodedSso;
+    try {
+      decodedSso = atob(sso);
+    } catch {
+      return invalid();
+    }
+    const claims = new URLSearchParams(decodedSso);
     const nonce = single(claims, "nonce"), id = single(claims, "external_id"), user = single(claims, "username");
     const tlRaw = single(claims, "trust_level");
     const trustLevel = /^[0-4]$/.test(tlRaw) ? +tlRaw : 0;
@@ -848,6 +902,14 @@ async function broker(request, env, ctx) {
       return error(429, `Daily audio limit (${limitMin} min/day) reached.`);
     }
     const freePreviewCount = isFinal ? 0 : Number(preRes[3]?.results?.[0]?.n || 0);
+    const maxCharge = isFinal
+      ? Math.max(1, estimateJobCredits(mode, { durationMs: declDurationMs }))
+      : freePreviewCount >= LIVE_FREE_PREVIEWS_BETWEEN_FINALS
+        ? 1
+        : 0;
+    if (maxCharge > 0 && user.balance_credits < maxCharge) {
+      return error(402, "Insufficient credits. Earn credits in Contribute.");
+    }
 
     const jobId = makeId("liv");
     const podMode = mode === "speech_yi" ? "stt" : mode;
@@ -930,6 +992,20 @@ async function broker(request, env, ctx) {
         });
         if (debit.ok && typeof debit.balance === "number") balanceAfter = debit.balance;
       }
+      if (isFinal && actualMs > 0) {
+        const prev = Number(await getSystemSetting(sql, dayKey, "0"));
+        const addCents = Math.max(1, Math.ceil((actualMs / 60000) * CREDIT_RATES.EST_CENTS_PER_AUDIO_MIN));
+        const nextSpent = prev + addCents;
+        await setSystemSetting(sql, dayKey, String(nextSpent), now);
+        const curCap = Number(await getSystemSetting(sql, "daily_spend_cap_cents", String(CREDIT_RATES.DEFAULT_DAILY_SPEND_CAP_CENTS)));
+        if (prev < curCap && nextSpent >= curCap) {
+          await enqueueAdminWebhook(null, env, sql, "ops.spend_cap_hit", {
+            utc_day: utcDayKey(now),
+            spent_cents: nextSpent,
+            cap_cents: curCap,
+          }, now);
+        }
+      }
       // Zero-retention: never store live audio in R2 or live transcript text in D1
       await sql(
         `INSERT INTO jobs(job_id, user_id, mode, direction, status, credits_held, credits_final, duration_ms, private_note, watermark_bits, r2_audio_key, result_json, created_at, updated_at)
@@ -946,7 +1022,7 @@ async function broker(request, env, ctx) {
       ).run();
     };
     if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(persistLiveWork().catch(() => {}));
+      ctx.waitUntil(persistLiveWork().catch(err => console.error("[live] persist failed", String(err?.message || err))));
     } else {
       await persistLiveWork();
     }
@@ -1071,25 +1147,28 @@ async function broker(request, env, ctx) {
   }
   if (route === "POST auth/refresh") {
     if (user.rotated_grace_until) return error(401, "Token already rotated.");
+    const claimed = await sql(
+      "UPDATE auth_sessions SET rotated_grace_until = ? WHERE digest = ? AND rotated_grace_until IS NULL RETURNING digest",
+      now + ROTATION_GRACE_SEC,
+      user.session_digest
+    ).first();
+    if (!claimed) return error(401, "Token already rotated.");
     const newToken = "3y_tok_" + opaque();
     const newExpires = now + SESSION_TTL_SEC;
     const newSid = makeId("ses");
     const country = request.headers.get("cf-ipcountry") || null;
-    await env.DB.batch([
-      sql("UPDATE auth_sessions SET rotated_grace_until = ? WHERE digest = ?", now + ROTATION_GRACE_SEC, user.session_digest),
-      sql(
-        "INSERT INTO auth_sessions(digest, user_id, platform, expires, session_id, device_label, created_at, last_used_at, ip_country) VALUES(?,?,?,?,?,?,?,?,?)",
-        await hash(newToken),
-        user.jtech_user_id,
-        user.platform,
-        newExpires,
-        newSid,
-        user.device_label || user.platform,
-        now,
-        now,
-        country
-      ),
-    ]);
+    await sql(
+      "INSERT INTO auth_sessions(digest, user_id, platform, expires, session_id, device_label, created_at, last_used_at, ip_country) VALUES(?,?,?,?,?,?,?,?,?)",
+      await hash(newToken),
+      user.jtech_user_id,
+      user.platform,
+      newExpires,
+      newSid,
+      user.device_label || user.platform,
+      now,
+      now,
+      country
+    ).run();
     return Response.json({ token: newToken, session_id: newSid, expires_at: newExpires }, { headers });
   }
   if (route === "GET auth/sessions") {
@@ -1198,6 +1277,10 @@ async function broker(request, env, ctx) {
     await env.DB.batch([
       sql("UPDATE users SET consent_diagnostics=0, consent_model_sharing=0 WHERE jtech_user_id=?", user.jtech_user_id),
       sql("DELETE FROM telemetry_events WHERE user_id=?", user.jtech_user_id),
+      sql(
+        "DELETE FROM contribute_corrections WHERE clip_id IN (SELECT clip_id FROM contribute_clips WHERE source_user_id=? AND status='open')",
+        user.jtech_user_id
+      ),
       sql("DELETE FROM contribute_clips WHERE source_user_id=? AND status='open'", user.jtech_user_id),
     ]);
     return new Response(null, { status: 204, headers });
@@ -1224,7 +1307,7 @@ async function broker(request, env, ctx) {
       direction = String(body.direction || "");
       if (!["yi-en", "en-yi"].includes(direction)) return error(400, "direction must be yi-en or en-yi.");
       textInput = String(body.text || "").trim();
-      if (!textInput || textInput.length > 20000) return error(400, "Invalid text length.");
+      if (!textInput || textInput.length > 4096) return error(400, "Invalid text length.");
       privateNote = body.private_note === true || body.private_note === 1;
     } else if (ct.startsWith("multipart/form-data")) {
       const form = await request.formData().catch(() => null);
@@ -1242,6 +1325,7 @@ async function broker(request, env, ctx) {
       filename = String(file.name || "audio.wav").slice(0, 128);
       // Conservative duration estimate if client didn't pass duration_ms (~16 kB/s compressed/WAV fallback)
       if (!durationMs) durationMs = Math.max(30000, Math.ceil((audioBytes.byteLength / 32000) * 1000));
+      durationMs = Math.max(durationMs, Math.min(300000, Math.round(audioBytes.byteLength / 32)));
     } else {
       return error(415, "Unsupported content type.");
     }
@@ -1387,18 +1471,40 @@ async function broker(request, env, ctx) {
     if (job.status === "failed" || job.status === "cancelled") {
       return Response.json({ status: job.status, job_id: job.job_id, error: job.error_msg || "Job failed" }, { headers });
     }
+    if (job.status === "settling") {
+      return Response.json({ status: "running", job_id: job.job_id }, { headers });
+    }
     const rp = await pollRunpodStatus(env, job.runpod_job_id || job.job_id);
     if (!rp) return Response.json({ status: "running", job_id: job.job_id }, { headers });
-    if (rp.status === "COMPLETED" && rp.output && typeof rp.output.error !== "string") {
-      const done = await finalizeCompletedJob(env, sql, job, user, rp.output, now, { ctx });
-      return Response.json(done, { headers });
-    }
-    if (
+    const isTerminalCompleted = rp.status === "COMPLETED" && rp.output && typeof rp.output.error !== "string";
+    const isTerminalFailed =
       rp.status === "FAILED" ||
       rp.status === "CANCELLED" ||
       rp.status === "TIMED_OUT" ||
-      (rp.status === "COMPLETED" && rp.output && typeof rp.output.error === "string")
-    ) {
+      (rp.status === "COMPLETED" && rp.output && typeof rp.output.error === "string");
+    if (isTerminalCompleted || isTerminalFailed) {
+      const claimed = await sql(
+        "UPDATE jobs SET status='settling', updated_at=? WHERE job_id=? AND status IN ('queued','running') RETURNING job_id",
+        now,
+        job.job_id
+      ).first();
+      if (!claimed) {
+        const latest = await sql("SELECT * FROM jobs WHERE job_id = ? AND user_id = ?", jobId, user.jtech_user_id).first();
+        if (latest?.status === "completed") {
+          const parsed = latest.result_json ? JSON.parse(latest.result_json) : { text: "" };
+          return Response.json({ status: "completed", job_id: latest.job_id, ...parsed }, { headers });
+        }
+        if (latest?.status === "failed" || latest?.status === "cancelled") {
+          return Response.json({ status: latest.status, job_id: latest.job_id, error: latest.error_msg || "Job failed" }, { headers });
+        }
+        return Response.json({ status: "running", job_id: job.job_id }, { headers });
+      }
+    }
+    if (isTerminalCompleted) {
+      const done = await finalizeCompletedJob(env, sql, job, user, rp.output, now, { ctx });
+      return Response.json(done, { headers });
+    }
+    if (isTerminalFailed) {
       const st = rp.status === "CANCELLED" ? "cancelled" : "failed";
       await recordLedgerMutation(env, sql, makeId, {
         userId: job.user_id,
@@ -1415,7 +1521,7 @@ async function broker(request, env, ctx) {
       return Response.json({ status: st, job_id: job.job_id, error: errMsg }, { headers });
     }
     const mapped = rp.status === "IN_QUEUE" ? "queued" : "running";
-    if (mapped !== job.status) await sql("UPDATE jobs SET status=?, updated_at=? WHERE job_id=?", mapped, now, job.job_id).run();
+    if (mapped !== job.status) await sql("UPDATE jobs SET status=?, updated_at=? WHERE job_id=? AND status IN ('queued','running')", mapped, now, job.job_id).run();
     return Response.json({ status: mapped, job_id: job.job_id }, { headers });
   }
 
@@ -1469,10 +1575,24 @@ async function broker(request, env, ctx) {
     let corrStatus = "pending";
     if (clip.is_canary === 1 && clip.canary_gold_text) {
       const pass = normalizeConsensus(text) === normalizeConsensus(clip.canary_gold_text);
-      const seen = (user.canary_seen || 0) + 1;
-      const passed = (user.canary_passed || 0) + (pass ? 1 : 0);
-      const freeze = seen >= 4 && passed / seen < 0.7 ? 1 : user.earning_frozen;
-      await sql("UPDATE users SET canary_seen=?, canary_passed=?, earning_frozen=? WHERE jtech_user_id=?", seen, passed, freeze, user.jtech_user_id).run();
+      const passInt = pass ? 1 : 0;
+      const updatedUser = await sql(
+        `UPDATE users
+            SET canary_seen = canary_seen + 1,
+                canary_passed = canary_passed + ?,
+                earning_frozen = CASE
+                  WHEN (canary_seen + 1) >= 4 AND ((canary_passed + ?) * 1.0 / (canary_seen + 1)) < 0.7 THEN 1
+                  ELSE earning_frozen
+                END
+          WHERE jtech_user_id = ?
+          RETURNING canary_seen, canary_passed, earning_frozen`,
+        passInt,
+        passInt,
+        user.jtech_user_id
+      ).first();
+      const seen = Number(updatedUser?.canary_seen ?? (user.canary_seen || 0) + 1);
+      const passed = Number(updatedUser?.canary_passed ?? (user.canary_passed || 0) + passInt);
+      const freeze = Number(updatedUser?.earning_frozen ?? user.earning_frozen);
       if (freeze === 1 && user.earning_frozen !== 1) {
         enqueueAdminWebhook(ctx, env, sql, "user.canary_frozen", {
           user_id: user.jtech_user_id,
@@ -1541,7 +1661,12 @@ async function broker(request, env, ctx) {
     for (const [, group] of counts.entries()) {
       if (group.length >= minAgree) {
         const winningText = group[0].corrected_text;
-        await sql("UPDATE contribute_clips SET status='consensus', consensus_text=? WHERE clip_id=?", winningText, clipId).run();
+        const claimed = await sql(
+          "UPDATE contribute_clips SET status='consensus', consensus_text=? WHERE clip_id=? AND status='open' RETURNING clip_id",
+          winningText,
+          clipId
+        ).first();
+        if (!claimed) break;
         for (const winner of group) {
           await sql(
             "UPDATE contribute_corrections SET status='accepted', credits_awarded=? WHERE id=?",
@@ -1572,6 +1697,7 @@ async function broker(request, env, ctx) {
   }
 
   if (route === "POST contribute/upload-url") {
+    if (user.earning_frozen === 1) return error(403, "Credit earning is paused.");
     const body = (await request.json().catch(() => null)) ?? {};
     const filename = String(body.filename || "").trim();
     const bytes = Number(body.bytes);
@@ -1619,12 +1745,24 @@ async function broker(request, env, ctx) {
     const submissionId = String(body.submission_id || "");
     if (!SAFE_ID_RE.test(submissionId)) return error(400, "Invalid submission_id.");
     const sub = await sql(
-      "SELECT submission_id, filename, bytes, user_note, status FROM zip_submissions WHERE submission_id = ? AND user_id = ?",
+      "SELECT submission_id, filename, bytes, user_note, r2_key, status FROM zip_submissions WHERE submission_id = ? AND user_id = ?",
       submissionId,
       user.jtech_user_id
     ).first();
     if (!sub) return error(404, "Submission not found.");
     if (sub.status === "uploading") {
+      const usingPresignedS3 = Boolean(env.R2_ACCOUNT_ID && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY && env.R2_QUARANTINE_BUCKET);
+      if (
+        env.R2_QUARANTINE &&
+        typeof env.R2_QUARANTINE.head === "function" &&
+        env.ALLOW_TEST_UPLOAD_STUB !== "1" &&
+        !usingPresignedS3
+      ) {
+        const objHead = sub.r2_key ? await env.R2_QUARANTINE.head(sub.r2_key).catch(() => null) : null;
+        if (!objHead) {
+          return error(400, "Uploaded archive not found in quarantine storage.");
+        }
+      }
       await sql("UPDATE zip_submissions SET status='review', updated_at=? WHERE submission_id=?", now, submissionId).run();
       enqueueAdminWebhook(ctx, env, sql, "upload.finalized", {
         submission_id: submissionId,

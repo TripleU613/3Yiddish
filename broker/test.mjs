@@ -965,3 +965,289 @@ test("Agent media review for opt-in clips: Hot Pod capture, audio stream, seed, 
   assert.equal(jobsRes.jobs.length, 1);
   assert.equal(jobsRes.jobs[0].status, "completed");
 });
+
+test("dispatchToRunpod network error refunds held credits and pollRunpodStatus network error stays running", async () => {
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    RUNPOD_ENDPOINT_ID: "ep_test",
+    RUNPOD_API_KEY: "rp_secret_key",
+  });
+  const u = await f.signIn("desktop", { external_id: "301", username: "NetErr", trust_level: "1" });
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Network failure on dispatchToRunpod -> 503 + full refund (balance stays 150)
+    globalThis.fetch = async () => {
+      throw new TypeError("network down");
+    };
+    const fd = new FormData();
+    fd.set("mode", "stt");
+    fd.set("duration_ms", "60000");
+    fd.set("file", new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" }), "net.wav");
+    const disRes = await f.call("transcribe", fd, u.token);
+    assert.equal(disRes.status, 503);
+    assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 150);
+
+    // 2. Queued job where pollRunpodStatus hits network error -> returns 200 { status: "running" } instead of 503
+    globalThis.fetch = async () => new Response(JSON.stringify({ id: "rp_net_1", status: "IN_QUEUE" }), { status: 200 });
+    const sub = await f.call("transcribe", fd, u.token);
+    assert.equal(sub.status, 202);
+    const { job_id } = await sub.json();
+
+    globalThis.fetch = async () => {
+      throw new TypeError("poll timeout");
+    };
+    const pollRes = await f.call(`jobs/${job_id}`, undefined, u.token);
+    assert.equal(pollRes.status, 200);
+    assert.equal((await pollRes.json()).status, "running");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("duration_ms=1 large WAV floor, excess settlement debit, and translate 4096-char limit", async () => {
+  let podOutputMs = 62500;
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    POD_DISPATCH: async ({ mode }) => {
+      if (mode === "translate") return { status: "COMPLETED", output: { text: "ok" } };
+      return { status: "COMPLETED", output: { text: "שלום", audio_ms: podOutputMs, words: [] } };
+    },
+  });
+  const u = await f.signIn("desktop", { external_id: "302", username: "FloorUser", trust_level: "1" }); // 150 cr
+
+  // Translate > 4096 chars rejected 400
+  const tooLong = await f.call("transcribe", { mode: "translate", direction: "en-yi", text: "a".repeat(4097) }, u.token);
+  assert.equal(tooLong.status, 400);
+
+  // 2,000,000-byte WAV with duration_ms=1 floors to 62500ms -> 11 credits (not 5!)
+  const largeBuf = new Uint8Array(2_000_000);
+  const fdLarge = new FormData();
+  fdLarge.set("mode", "stt");
+  fdLarge.set("duration_ms", "1");
+  fdLarge.set("file", new Blob([largeBuf], { type: "audio/wav" }), "large.wav");
+  const r1 = await f.call("transcribe", fdLarge, u.token);
+  assert.equal(r1.status, 200);
+  const j1 = await r1.json();
+  const row1 = f.db.prepare("SELECT duration_ms, credits_held, credits_final FROM jobs WHERE job_id=?").get(j1.job_id);
+  assert.equal(row1.duration_ms, 62500);
+  assert.equal(row1.credits_held, 11);
+  assert.equal(row1.credits_final, 11);
+  assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 139);
+
+  // Excess settlement: declared 30000ms (holds 5 cr), actual pod output is 120000ms (20 cr) -> debits extra 15 cr!
+  podOutputMs = 120000;
+  const fdShort = new FormData();
+  fdShort.set("mode", "stt");
+  fdShort.set("duration_ms", "30000");
+  fdShort.set("file", new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" }), "short.wav");
+  const r2 = await f.call("transcribe", fdShort, u.token);
+  assert.equal(r2.status, 200);
+  const j2 = await r2.json();
+  const row2 = f.db.prepare("SELECT credits_held, credits_final FROM jobs WHERE job_id=?").get(j2.job_id);
+  assert.equal(row2.credits_held, 5);
+  assert.equal(row2.credits_final, 20);
+  assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 119);
+});
+
+test("DELETE account/telemetry succeeds when open clips have child contribute_corrections", async () => {
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    POD_DISPATCH: async () => ({ status: "COMPLETED", output: { text: "שלום עליכם", audio_ms: 60000, words: [] } }),
+  });
+  const speaker = await f.signIn("desktop", { external_id: "303", username: "Speaker", trust_level: "1" });
+  const reviewer = await f.signIn("cli", { external_id: "304", username: "Reviewer", trust_level: "1" });
+  await f.call("account/preferences", { consent_model_sharing: true }, speaker.token, { method: "PATCH" });
+
+  const fd = new FormData();
+  fd.set("mode", "stt");
+  fd.set("duration_ms", "60000");
+  fd.set("file", new Blob([new Uint8Array(64).fill(3)], { type: "audio/wav" }), "clip.wav");
+  assert.equal((await f.call("transcribe", fd, speaker.token)).status, 200);
+
+  const nextClip = await (await f.call("contribute/next", undefined, reviewer.token)).json();
+  assert.equal((await f.call("contribute/correct", { clip_id: nextClip.clip_id, text: "שלום עליכם רבי" }, reviewer.token)).status, 200);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM contribute_corrections WHERE clip_id=?").get(nextClip.clip_id).n, 1);
+
+  const delRes = await f.call("account/telemetry", undefined, speaker.token, { method: "DELETE" });
+  assert.equal(delRes.status, 204);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM contribute_corrections WHERE clip_id=?").get(nextClip.clip_id).n, 0);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM contribute_clips WHERE source_user_id=303").get().n, 0);
+  assert.equal([...f.r2Store.keys()].filter(k => k.startsWith("con:")).length, 0);
+});
+
+test("models/v4/file rejects expired exp (403) and malformed/unsatisfiable Range (416)", async () => {
+  const secret = "model-sign-test-secret";
+  const f = fixture({ EPHEMERAL_FETCH_SECRET: secret });
+  await f.env.R2_MODELS.put("v4/yiddish-frontier-v4-q4_k_m.gguf", new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+  const u = await f.signIn("desktop", { external_id: "305", username: "DlUser", trust_level: "1" });
+  const manifest = await (await f.call("models/latest", undefined, u.token)).json();
+  const dlRoute = manifest.download_url.replace("https://yiddish.tripleu.org/api/v1/", "");
+
+  // Expired exp even with valid HMAC signature -> 403
+  const expiredExp = "1000000000";
+  const expiredSig = createHmac("sha256", secret).update(`model:v4:305:${expiredExp}`).digest("hex");
+  assert.equal((await f.call(`models/v4/file?uid=305&exp=${expiredExp}&sig=${expiredSig}`)).status, 403);
+
+  // Bad / unsatisfiable Range headers -> 416
+  assert.equal((await f.call(dlRoute, undefined, undefined, { headers: { Range: "bytes=not-a-range" } })).status, 416);
+  assert.equal((await f.call(dlRoute, undefined, undefined, { headers: { Range: "bytes=99-100" } })).status, 416);
+  assert.equal((await f.call(dlRoute, undefined, undefined, { headers: { Range: "bytes=5-2" } })).status, 416);
+});
+
+test("live/chunk returns 402 on low balance before GPU and updates daily spend cap + webhook", async () => {
+  let podCalls = 0;
+  const webhooks = [];
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    ADMIN_JTECH_USER_IDS: "999",
+    ADMIN_WEBHOOK_URL: "https://agent.example.test/hooks/live",
+    WEBHOOK_DISPATCH: async req => {
+      webhooks.push(req);
+      return { status: 200 };
+    },
+    POD_DISPATCH: async () => {
+      podCalls += 1;
+      return { status: "COMPLETED", output: { text: "שלום", audio_ms: 60000, words: [] } };
+    },
+  });
+  const lowUser = await f.signIn("android", { external_id: "306", username: "LowBal", trust_level: "0" });
+  const admin = await f.signIn("desktop", { external_id: "999", username: "Admin", trust_level: "4" });
+  const admHdrs = { "cf-access-authenticated-user-email": "admin@example.test" };
+
+  // Set user balance to 2 credits (too low for final stt chunk where maxCharge=5)
+  await f.call("admin/users/306/adjust", { delta: -28, reason: "test_low" }, admin.token, { headers: admHdrs });
+  const mkLive = ms => {
+    const fd = new FormData();
+    fd.set("mode", "stt");
+    fd.set("final", "true");
+    fd.set("duration_ms", String(ms));
+    fd.set("file", new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" }), "live.wav");
+    return fd;
+  };
+  assert.equal((await f.call("live/chunk", mkLive(30000), lowUser.token)).status, 402);
+  assert.equal(podCalls, 0);
+
+  // Give user credits, set daily_spend_cap_cents=1, send final 60s chunk -> updates daily_spend_cents & fires ops.spend_cap_hit
+  await f.call("admin/users/306/adjust", { delta: 50, reason: "top_up" }, admin.token, { headers: admHdrs });
+  await f.call("admin/ops", { daily_spend_cap_cents: 1 }, admin.token, { headers: admHdrs });
+  const okLive = await f.call("live/chunk", mkLive(60000), lowUser.token);
+  assert.equal(okLive.status, 200);
+  const kvRow = f.db.prepare("SELECT value FROM system_kv WHERE key LIKE 'daily_spend_cents_%'").get();
+  assert.ok(kvRow && Number(kvRow.value) >= 1);
+  assert.ok(webhooks.some(w => w.event === "ops.spend_cap_hit"));
+});
+
+test("frozen user upload-url 403, malformed base64 sso 400, and /privacy /terms SPA routes", async () => {
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    ADMIN_JTECH_USER_IDS: "999",
+    EPHEMERAL_FETCH_SECRET: "zip-secret",
+  });
+  const u = await f.signIn("cli", { external_id: "307", username: "FrozenUser", trust_level: "1" });
+  const admin = await f.signIn("desktop", { external_id: "999", username: "Admin", trust_level: "4" });
+  await f.call("admin/users/307/adjust", { earning_frozen: true, reason: "freeze" }, admin.token, {
+    headers: { "cf-access-authenticated-user-email": "admin@example.test" },
+  });
+  assert.equal((await f.call("contribute/upload-url", { filename: "x.zip", bytes: 128 }, u.token)).status, 403);
+
+  // Signed malformed base64 sso -> 400 instead of uncaught 503
+  const badSso = "not!valid!base64";
+  const badSig = createHmac("sha256", f.env.JTECH_SSO_SECRET).update(badSso).digest("hex");
+  const cbRes = await f.call("auth/jtech/callback?" + new URLSearchParams({ sso: badSso, sig: badSig }));
+  assert.equal(cbRes.status, 400);
+
+  // /privacy and /terms SPA routes serve index.html
+  const { default: worker } = await import("./worker.mjs");
+  const spaEnv = {
+    ASSETS: {
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/index.html") {
+          return new Response("<!doctype html><div id=app></div>", { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    },
+  };
+  for (const path of ["/privacy", "/privacy/", "/terms", "/terms/"]) {
+    const r = await worker.fetch(new Request(`https://yiddish.tripleu.org${path}`), spaEnv);
+    assert.equal(r.status, 200, path);
+  }
+});
+
+test("atomic claims prevent double-pay on approve/clip-review/jobs, finalize checks R2, scanner purges infected R2, and webhook sanitizes/retries", async () => {
+  const adminSecret = "adm_secret_atomic_test_0123456789abcdef0123456789abcd";
+  const webhooks = [];
+  const pending = [];
+  const ctx = { waitUntil: p => pending.push(p) };
+  const f = fixture({
+    STARTER_CREDITS: "1",
+    ADMIN_JTECH_USER_IDS: "999",
+    ADMIN_API_SECRET: adminSecret,
+    EPHEMERAL_FETCH_SECRET: "atomic-eph-secret",
+    SCANNER_SECRET: "atomic-scanner-secret",
+    ADMIN_WEBHOOK_URL: "https://discord.com/api/webhooks/123/abc",
+    WEBHOOK_DISPATCH: async req => {
+      webhooks.push(req);
+      return { status: 200 };
+    },
+  });
+  const agentHdrs = { "X-Admin-Key": adminSecret };
+  const u = await f.signIn("desktop", { external_id: "308", username: "AtomicUser", trust_level: "1" }); // 150 cr
+
+  // 1. Finalize requires R2 object when using native R2 upload; missing -> 400
+  const zipBytes = new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4]);
+  const up1 = await (await f.call("contribute/upload-url", { filename: "a.zip", bytes: zipBytes.byteLength, user_note: "hack ```json" }, u.token)).json();
+  assert.equal((await f.call("contribute/finalize", { submission_id: up1.submission_id }, u.token)).status, 400);
+
+  // Upload then finalize, then approve twice -> second approve returns 404 and does NOT double-pay!
+  const put1 = up1.upload_url.replace("https://yiddish.tripleu.org/api/v1/", "");
+  assert.equal((await f.call(put1, zipBytes, undefined, { method: "PUT" })).status, 200);
+  assert.equal((await f.call("contribute/finalize", { submission_id: up1.submission_id }, u.token, { ctx })).status, 200);
+  await Promise.all(pending.splice(0));
+  // Check Discord embed sanitized triple backticks in user_note
+  const finHook = webhooks.find(w => w.event === "upload.finalized");
+  assert.ok(finHook && !finHook.payload.embeds[0].description.includes("hack ```json"));
+  assert.ok(finHook.payload.embeds[0].description.includes("hack '''json"));
+
+  assert.equal((await f.call(`admin/uploads/${up1.submission_id}/approve`, { credits: 100 }, undefined, { headers: agentHdrs })).status, 200);
+  assert.equal((await f.call(`admin/uploads/${up1.submission_id}/approve`, { credits: 100 }, undefined, { headers: agentHdrs })).status, 404);
+  assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 250);
+
+  // 2. Scanner infected deletes R2_QUARANTINE object
+  const up2 = await (await f.call("contribute/upload-url", { filename: "bad.zip", bytes: zipBytes.byteLength }, u.token)).json();
+  const put2 = up2.upload_url.replace("https://yiddish.tripleu.org/api/v1/", "");
+  assert.equal((await f.call(put2, zipBytes, undefined, { method: "PUT" })).status, 200);
+  assert.equal((await f.call("contribute/finalize", { submission_id: up2.submission_id }, u.token)).status, 200);
+  assert.equal([...f.r2Store.keys()].filter(k => k.includes(up2.submission_id)).length, 1);
+  assert.equal(
+    (await f.call(`internal/uploads/${up2.submission_id}/scan`, { scan_status: "infected" }, undefined, {
+      headers: { "x-scanner-token": "atomic-scanner-secret" },
+    })).status,
+    200
+  );
+  assert.equal([...f.r2Store.keys()].filter(k => k.includes(up2.submission_id)).length, 0);
+
+  // 3. Clip review approve twice does NOT double-award reward_credits
+  f.db.prepare("INSERT INTO contribute_clips(clip_id, source_user_id, r2_audio_key, draft_text, duration_ms, status, created_at) VALUES('c_dup', 308, 'c.wav', 'שלום', 10000, 'open', 1)").run();
+  const rev1 = await (await f.call("admin/clips/c_dup/review", { action: "approve", gold_text: "שלום", reward_credits: 25 }, undefined, { headers: agentHdrs })).json();
+  assert.equal(rev1.bonus_balance_after, 275);
+  const rev2 = await (await f.call("admin/clips/c_dup/review", { action: "approve", gold_text: "שלום", reward_credits: 25 }, undefined, { headers: agentHdrs })).json();
+  assert.equal(rev2.bonus_balance_after, null);
+  assert.equal((await (await f.call("credits", undefined, u.token)).json()).balance_credits, 275);
+
+  // 4. Webhook live fetch retries once on 5xx and succeeds
+  const { dispatchAdminWebhook } = await import("./src/webhooks.mjs");
+  let attempts = 0;
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => {
+      attempts += 1;
+      return new Response("err", { status: attempts === 1 ? 502 : 200 });
+    };
+    const whRes = await dispatchAdminWebhook({ ADMIN_WEBHOOK_URL: "https://127.0.0.1:9999/hook" }, null, "admin.test", { actor: "test" }, 1700000000);
+    assert.equal(whRes.sent, true);
+    assert.equal(attempts, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

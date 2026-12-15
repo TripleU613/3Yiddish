@@ -22,6 +22,7 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,38 @@ MAX_ZIP_BYTES = 250 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1.0 GiB
 MAX_ENTRIES = 5000
 MAX_RATIO = 50.0
+CHUNK_SIZE = 65536
+
+
+class _ZipRejectedError(Exception):
+    def __init__(self, reason: str, detail: dict[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = detail or {}
+
+
+def _safe_extract(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    out_file: Path,
+    remaining_budget: int,
+) -> int:
+    """Stream-extract a ZIP member in 64 KiB chunks while enforcing uncompressed byte and ratio caps."""
+    written = 0
+    cap = min(MAX_UNCOMPRESSED_BYTES, max(0, remaining_budget))
+    comp = max(1, info.compress_size)
+    with zf.open(info, "r") as src, open(out_file, "wb") as dst:
+        while True:
+            chunk = src.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > cap:
+                raise _ZipRejectedError("zip_bomb_size", {"uncompressed_bytes": written})
+            if written > 1024 * 1024 and (written / comp) > MAX_RATIO:
+                raise _ZipRejectedError("zip_bomb_ratio", {"entry": info.filename[:120]})
+            dst.write(chunk)
+    return written
 
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".mp4", ".webm"}
 TEXT_EXTS = {".txt", ".json", ".jsonl", ".srt", ".vtt", ".csv", ".tsv", ".md"}
@@ -157,20 +190,26 @@ def scan_zip(zip_path: Path) -> dict[str, Any]:
             audio_broken = 0
             total_duration_s = 0.0
             sample_rates: set[int] = set()
+            remaining_budget = MAX_UNCOMPRESSED_BYTES
 
-            for idx, info in enumerate(audio_entries):
-                ext = Path(info.filename).suffix.lower()
-                out_file = td_path / f"clip_{idx:05d}{ext}"
-                with zf.open(info, "r") as src, open(out_file, "wb") as dst:
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
-                ok, dur, sr = _probe_audio(out_file)
-                if ok:
-                    audio_ok += 1
-                    total_duration_s += dur
-                    if sr:
-                        sample_rates.add(sr)
-                else:
-                    audio_broken += 1
+            try:
+                for idx, info in enumerate(audio_entries):
+                    ext = Path(info.filename).suffix.lower()
+                    out_file = td_path / f"clip_{idx:05d}{ext}"
+                    extracted = _safe_extract(zf, info, out_file, remaining_budget)
+                    remaining_budget -= extracted
+                    ok, dur, sr = _probe_audio(out_file)
+                    if ok:
+                        audio_ok += 1
+                        total_duration_s += dur
+                        if sr:
+                            sample_rates.add(sr)
+                    else:
+                        audio_broken += 1
+            except _ZipRejectedError as exc:
+                return {"scan_status": "rejected", "summary": {"reason": exc.reason, **exc.detail}}
+            except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error):
+                return {"scan_status": "rejected", "summary": {"reason": "corrupt_zip"}}
 
             clam_extracted = _run_clamav(td_path) if audio_entries else clam_zip
             if clam_extracted == "infected":

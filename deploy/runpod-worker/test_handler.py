@@ -136,8 +136,14 @@ class RunpodWorkerTests(unittest.TestCase):
         )
         self.assertIn("error", empty_txt)
 
+        max_ok = worker_mod.handler(
+            {"input": {"mode": "translate", "direction": "yi-en", "text": "x" * 4096}},
+            worker=fw,
+        )
+        self.assertEqual(max_ok, {"text": "Hello world"})
+
         too_long = worker_mod.handler(
-            {"input": {"mode": "translate", "direction": "yi-en", "text": "x" * 20001}},
+            {"input": {"mode": "translate", "direction": "yi-en", "text": "x" * 4097}},
             worker=fw,
         )
         self.assertIn("error", too_long)
@@ -268,6 +274,22 @@ class RunpodWorkerTests(unittest.TestCase):
             self.assertEqual(r2["text"], "טעסט")
         finally:
             pw.close()
+
+    def test_persistent_worker_startup_failure_cleanup(self) -> None:
+        for script in (
+            "print('not-json', flush=True); import time; time.sleep(10)",
+            "import json, time; print(json.dumps({'ready': False}), flush=True); time.sleep(10)",
+            "import sys; sys.exit(3)",
+        ):
+            pw = worker_mod.PersistentWorker(
+                cmd=[sys.executable, "-c", script], startup_timeout_s=5.0
+            )
+            try:
+                with self.assertRaises(RuntimeError):
+                    pw.request({"mode": "health"})
+                self.assertIsNone(pw._proc)  # noqa: SLF001
+            finally:
+                pw.close()
 
 
 class PodServerTests(unittest.TestCase):
@@ -416,6 +438,229 @@ class PodServerTests(unittest.TestCase):
                 self.assertEqual(h["busy"], False)
                 self.assertEqual(h["queued"], 0)
         finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_auth_query_strip_wav_edge_cases_and_limits(self) -> None:
+        import http.client
+        import json
+        import socket
+
+        import pod_server  # noqa: PLC0415
+
+        # Empty 0-sample WAV returns silent (True, 0); truncated/non-WAV returns (False, 0)
+        empty_wav = make_sine_wav(0.0)
+        self.assertEqual(pod_server._wav_is_silent_live(empty_wav), (True, 0))  # noqa: SLF001
+        for garbage in (b"", b"RIFF", b"not-a-wav" * 10, b"RIFF\x24\x00\x00\x00WAVEjunk"):
+            self.assertEqual(pod_server._wav_is_silent_live(garbage), (False, 0))  # noqa: SLF001
+
+        fw = _FakeWorker()
+        srv = pod_server.PodServer(("127.0.0.1", 0), fw, "tok-secret")
+        srv.engine_name = "gpu"
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # /health?foo=bar -> 200
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/health?foo=bar")
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode())
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(body["ok"])
+            finally:
+                conn.close()
+
+            # Missing auth -> 403 + Connection: close
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("POST", "/v1/infer", body=b"{}", headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                self.assertEqual((resp.getheader("Connection") or "").lower(), "close")
+            finally:
+                conn.close()
+
+            # Non-ASCII Bearer header (latin-1 and UTF-8 bytes) -> 403 cleanly, no thread crash
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/infer",
+                    body=b"{}",
+                    headers={
+                        "Authorization": "Bearer café",
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+            finally:
+                conn.close()
+
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                raw_req = (
+                    b"POST /v1/infer HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Authorization: Bearer \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 2\r\n\r\n{}"
+                )
+                sock.sendall(raw_req)
+                raw_resp = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+                self.assertTrue(raw_resp.startswith(b"HTTP/1.1 403 "))
+
+            # Translate text > 4096 chars rejected cleanly with 400
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                payload = json.dumps(
+                    {"mode": "translate", "direction": "en-yi", "text": "a" * 4097}
+                ).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/v1/infer",
+                    body=payload,
+                    headers={
+                        "Authorization": "Bearer tok-secret",
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                err_body = json.loads(resp.read().decode())
+                self.assertEqual(resp.status, 400)
+                self.assertIn("error", err_body)
+                self.assertEqual((resp.getheader("Connection") or "").lower(), "close")
+            finally:
+                conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_corrupt_audio_returns_400_and_timeout_releases_gate(self) -> None:
+        import http.client
+        import json
+
+        import pod_server  # noqa: PLC0415
+
+        # 1. Corrupt/undecodable audio from worker -> HTTP 400 instead of 500
+        class _BadAudioWorker:
+            def request(self, payload: dict) -> dict:
+                raise RuntimeError("Cannot decode audio: invalid header")
+
+        srv_bad = pod_server.PodServer(("127.0.0.1", 0), _BadAudioWorker(), "tok-secret")
+        port_bad = srv_bad.server_address[1]
+        t_bad = threading.Thread(target=srv_bad.serve_forever, daemon=True)
+        t_bad.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port_bad, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/infer",
+                    body=b"corrupt-bytes",
+                    headers={
+                        "Authorization": "Bearer tok-secret",
+                        "Content-Type": "application/octet-stream",
+                        "X-3Y-Mode": "stt",
+                    },
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode())
+                self.assertEqual(resp.status, 400)
+                self.assertIn("Cannot decode audio", body["error"])
+            finally:
+                conn.close()
+        finally:
+            srv_bad.shutdown()
+            srv_bad.server_close()
+
+        # 2. Subprocess hang timeout kills stuck worker and releases pod gate cleanly
+        mock_hanging_child = (
+            "import json, sys, time\n"
+            "print(json.dumps({'ready': True, 'engine': 'cpu', 'load_ms': 1}), flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    if req.get('text') == 'hang':\n"
+            "        time.sleep(30)\n"
+            "    print(json.dumps({'ok': True, 'text': 'אוקיי'}), flush=True)\n"
+        )
+        pw = worker_mod.PersistentWorker(
+            cmd=[sys.executable, "-c", mock_hanging_child],
+            startup_timeout_s=5.0,
+            infer_timeout_s=0.25,
+        )
+        srv = pod_server.PodServer(
+            ("127.0.0.1", 0), pw, "tok-secret", infer_timeout_s=0.25
+        )
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                payload = json.dumps(
+                    {"mode": "translate", "direction": "en-yi", "text": "hang"}
+                ).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/v1/infer",
+                    body=payload,
+                    headers={
+                        "Authorization": "Bearer tok-secret",
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 500)
+            finally:
+                conn.close()
+
+            # Stuck child should have been killed and cleared
+            self.assertIsNone(pw._proc)  # noqa: SLF001
+
+            # Gate must be released (busy=False, queued=0) and next request restarts cleanly
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/health")
+                hr = conn.getresponse()
+                h = json.loads(hr.read().decode())
+                self.assertEqual(hr.status, 200)
+                self.assertFalse(h["busy"])
+                self.assertEqual(h["queued"], 0)
+            finally:
+                conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                ok_payload = json.dumps(
+                    {"mode": "translate", "direction": "en-yi", "text": "ok"}
+                ).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/v1/infer",
+                    body=ok_payload,
+                    headers={
+                        "Authorization": "Bearer tok-secret",
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode())
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(body, {"text": "אוקיי"})
+            finally:
+                conn.close()
+        finally:
+            pw.close()
             srv.shutdown()
             srv.server_close()
 

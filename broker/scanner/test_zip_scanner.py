@@ -1,12 +1,15 @@
 import io
 import math
+import stat
 import struct
 import tempfile
 import unittest
+from unittest import mock
 import wave
 import zipfile
 from pathlib import Path
 
+import zip_scanner
 from zip_scanner import scan_zip
 
 
@@ -70,6 +73,70 @@ class TestZipScanner(unittest.TestCase):
             res = scan_zip(zp)
             self.assertEqual(res["scan_status"], "rejected")
             self.assertEqual(res["summary"]["reason"], "invalid_zip_magic")
+
+    def test_blocks_corrupt_truncated_zip(self):
+        with tempfile.TemporaryDirectory() as td:
+            zp = Path(td) / "trunc.zip"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("take1.wav", make_wav_bytes(0.5, 16000))
+            raw = buf.getvalue()
+            # Keep PK\x03\x04 magic but truncate central directory
+            zp.write_bytes(raw[: len(raw) // 2])
+            res = scan_zip(zp)
+            self.assertEqual(res["scan_status"], "rejected")
+            self.assertEqual(res["summary"]["reason"], "corrupt_zip")
+
+    def test_blocks_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            zp = Path(td) / "sym.zip"
+            with zipfile.ZipFile(zp, "w") as zf:
+                zi = zipfile.ZipInfo("link.wav")
+                zi.create_system = 3  # Unix
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, "/etc/passwd")
+            res = scan_zip(zp)
+            self.assertEqual(res["scan_status"], "rejected")
+            self.assertEqual(res["summary"]["reason"], "symlink_blocked")
+
+    def test_enforces_streaming_uncompressed_limit_on_spoofed_header(self):
+        with tempfile.TemporaryDirectory() as td:
+            zp = Path(td) / "big.zip"
+            with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("a.wav", b"\x00" * 150_000)
+
+            # 1. Direct _safe_extract test against real ZipFile with remaining_budget=100_000
+            out_file = Path(td) / "out.wav"
+            with zipfile.ZipFile(zp, "r") as zf:
+                info = zf.infolist()[0]
+                with self.assertRaises(zip_scanner._ZipRejectedError) as ctx:
+                    zip_scanner._safe_extract(zf, info, out_file, remaining_budget=100_000)
+                self.assertEqual(ctx.exception.reason, "zip_bomb_size")
+                self.assertLessEqual(out_file.stat().st_size, 100_000)
+
+            # 2. End-to-end scan_zip test where header file_size is spoofed to 10 bytes while stream yields 150_000 bytes
+            spoof_info = zipfile.ZipInfo("a.wav")
+            spoof_info.file_size = 10
+            spoof_info.compress_size = 10_000
+
+            class SpoofedZip:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def infolist(self):
+                    return [spoof_info]
+
+                def open(self, info, mode="r"):
+                    return io.BytesIO(b"\x00" * 150_000)
+
+            with mock.patch.object(zip_scanner, "MAX_UNCOMPRESSED_BYTES", 100_000), \
+                 mock.patch.object(zipfile, "ZipFile", return_value=SpoofedZip()):
+                res = scan_zip(zp)
+            self.assertEqual(res["scan_status"], "rejected")
+            self.assertEqual(res["summary"]["reason"], "zip_bomb_size")
 
 
 if __name__ == "__main__":

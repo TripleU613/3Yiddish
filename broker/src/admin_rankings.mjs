@@ -498,16 +498,15 @@ export async function handleAdminRoutes({ request, route, url, env, sql, user, a
     if (!Number.isInteger(credits) || credits < 100 || credits > 10000) {
       return error(400, "Credits bounty must be an integer between 100 and 10000.");
     }
-    const sub = await sql("SELECT * FROM zip_submissions WHERE submission_id = ? AND status = 'review'", subId).first();
-    if (!sub) return error(404, "Pending submission not found.");
-    await sql(
-      "UPDATE zip_submissions SET status='approved', credits_awarded=?, approved_clean_minutes=?, admin_note=?, updated_at=? WHERE submission_id=?",
+    const sub = await sql(
+      "UPDATE zip_submissions SET status='approved', credits_awarded=?, approved_clean_minutes=?, admin_note=?, updated_at=? WHERE submission_id=? AND status='review' RETURNING submission_id, user_id, r2_key",
       credits,
       cleanMinutes,
       adminNote,
       now,
       subId
-    ).run();
+    ).first();
+    if (!sub) return error(404, "Pending submission not found.");
     if (body.delete_quarantine === true && sub.r2_key && env.R2_QUARANTINE && typeof env.R2_QUARANTINE.delete === "function") {
       await env.R2_QUARANTINE.delete(sub.r2_key).catch(() => {});
     }
@@ -527,9 +526,13 @@ export async function handleAdminRoutes({ request, route, url, env, sql, user, a
     const subId = mReject[1];
     const body = (await request.json().catch(() => null)) ?? {};
     const reason = String(body.reason || "rejected").slice(0, 300);
-    const sub = await sql("SELECT submission_id, r2_key FROM zip_submissions WHERE submission_id = ? AND status = 'review'", subId).first();
+    const sub = await sql(
+      "UPDATE zip_submissions SET status='rejected', admin_note=?, updated_at=? WHERE submission_id=? AND status='review' RETURNING submission_id, r2_key",
+      reason,
+      now,
+      subId
+    ).first();
     if (!sub) return error(404, "Pending submission not found.");
-    await sql("UPDATE zip_submissions SET status='rejected', admin_note=?, updated_at=? WHERE submission_id=?", reason, now, subId).run();
     // Default true: purge rejected archive from R2 quarantine so junk does not accumulate
     if (body.delete_quarantine !== false && sub.r2_key && env.R2_QUARANTINE && typeof env.R2_QUARANTINE.delete === "function") {
       await env.R2_QUARANTINE.delete(sub.r2_key).catch(() => {});
@@ -662,7 +665,24 @@ export async function handleAdminRoutes({ request, route, url, env, sql, user, a
       if (!goldText) return error(400, "gold_text required.");
       const sealSlice = body.seal_slice ? String(body.seal_slice).trim().slice(0, 64) : "";
       const nextStatus = sealSlice ? "sealed" : "consensus";
-      await sql("UPDATE contribute_clips SET status=?, consensus_text=? WHERE clip_id=?", nextStatus, goldText, clipId).run();
+      const bonus = Number(body.reward_credits || 0);
+      const wantsBonus = Number.isInteger(bonus) && bonus > 0 && bonus <= 1000 && Boolean(clip.source_user_id);
+      let claimedOpen = false;
+      if (wantsBonus) {
+        const claimed = await sql(
+          "UPDATE contribute_clips SET status=?, consensus_text=? WHERE clip_id=? AND status='open' RETURNING clip_id",
+          nextStatus,
+          goldText,
+          clipId
+        ).first();
+        claimedOpen = Boolean(claimed);
+        if (!claimedOpen && clip.status === "open") {
+          return error(409, "Clip already reviewed.");
+        }
+      }
+      if (!claimedOpen) {
+        await sql("UPDATE contribute_clips SET status=?, consensus_text=? WHERE clip_id=?", nextStatus, goldText, clipId).run();
+      }
       if (sealSlice) {
         const variants = Array.isArray(body.acceptable_variants) ? body.acceptable_variants.slice(0, 50) : [];
         await sql(
@@ -676,8 +696,7 @@ export async function handleAdminRoutes({ request, route, url, env, sql, user, a
         ).run();
       }
       let bonusBalance = null;
-      const bonus = Number(body.reward_credits || 0);
-      if (Number.isInteger(bonus) && bonus > 0 && bonus <= 1000 && clip.source_user_id) {
+      if (wantsBonus && claimedOpen) {
         const mut = await recordLedgerMutation(env, sql, makeId, {
           userId: clip.source_user_id,
           delta: bonus,
@@ -687,7 +706,7 @@ export async function handleAdminRoutes({ request, route, url, env, sql, user, a
         });
         bonusBalance = mut.balance;
       }
-      await audit(sql, makeId, hash, request, adminUserId, actor, "review_clip_approve", "clip", clipId, { nextStatus, sealSlice, bonus }, now);
+      await audit(sql, makeId, hash, request, adminUserId, actor, "review_clip_approve", "clip", clipId, { nextStatus, sealSlice, bonus: wantsBonus && claimedOpen ? bonus : 0 }, now);
       return Response.json({ status: nextStatus, clip_id: clipId, bonus_balance_after: bonusBalance }, { headers });
     }
 
