@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import Example from './Example.vue'
+import InkBook from './InkBook.vue'
+import Signature from './Signature.vue'
 import { ref } from 'vue'
 import Night from './Night.vue'
+import Legal from './Legal.vue'
 declare const __THREE__: string
 declare const __WORD__: string
 declare const __APP_RELEASES__: {
@@ -14,7 +17,9 @@ declare const __APP_RELEASES__: {
 }[]
 const files = __APP_RELEASES__
 const logo = [__THREE__, __WORD__]
-document.title = 'Yiddish, in writing · 3Yiddish'
+const route = location.pathname.replace(/\/$/, '')
+const legal = route === '/privacy' ? 'privacy' : route === '/terms' ? 'terms' : null
+if (!legal) document.title = 'Yiddish, in writing · 3Yiddish'
 const modes = [
   {
     label: 'Transcribe',
@@ -28,8 +33,30 @@ const modes = [
   },
   {
     label: 'Live Reader',
-    body: 'Follow a conversation in large, moving captions. Scroll back to catch a phrase you missed. Live Reader runs on your device.',
+    body: 'Follow a conversation in large, moving captions. Scroll back to catch a phrase you missed. Choose Hosted or a compatible local engine.',
     line: 'Look up at the sky.',
+  },
+]
+const questions = [
+  {
+    title: 'Do I need a powerful computer?',
+    answer:
+      'No. Choose Hosted to process recordings on our servers. Sign in with your JTech Forums account to use your credits.',
+  },
+  {
+    title: 'Can I transcribe offline?',
+    answer:
+      'Yes. Install the optional local engine and a compatible model first. On Android, use the Local Engine APK that matches your app version. Select Local before recording.',
+  },
+  {
+    title: 'Where does my audio go?',
+    answer:
+      'Hosted sends your recording to the service for processing. Hosted Live streams audio as you speak. With an on-device engine selected, transcription runs on your device.',
+  },
+  {
+    title: 'How can I earn credits?',
+    answer:
+      'Open Contribute in your account menu to correct a 30-second transcript or submit a ZIP of recordings for review. Upload only material you have permission to share.',
   },
 ]
 const mode = ref(0)
@@ -61,8 +88,9 @@ function command(windows: boolean) {
 </script>
 
 <template>
-  <div class="home">
-    <section class="hero">
+  <Legal v-if="legal" :page="legal" />
+  <div v-else class="home">
+    <section class="hero" id="top">
       <Night />
       <div class="moon" aria-hidden="true"></div>
       <header>
@@ -78,7 +106,19 @@ function command(windows: boolean) {
           <a href="/benchmark">Benchmark</a>
         </nav>
         <a class="terminal" href="#download" @click="cli = true"
-          ><span aria-hidden="true">›_</span> Terminal</a
+          ><svg
+            width="23"
+            height="20"
+            viewBox="0 0 23 20"
+            fill="none"
+            stroke="currentColor"
+            stroke-linecap="round"
+            stroke-width="2.2"
+            aria-hidden="true"
+          >
+            <path d="M3 4 9 10 3 16M12 16Q16 15 20 16" />
+          </svg>
+          Terminal</a
         >
       </header>
       <div class="pitch">
@@ -97,7 +137,7 @@ function command(windows: boolean) {
         </div>
         <h1>
           Yiddish,
-          <em>in writing.</em>
+          <Signature />
         </h1>
         <p>
           Turn Yiddish voice notes, conversations and lectures into text you can
@@ -124,7 +164,16 @@ function command(windows: boolean) {
       <section id="preview">
         <div>
           <small>01 / The app</small>
-          <h2>From speech to text.</h2>
+          <h2>
+            From speech
+            <em
+              >to text.<svg aria-hidden="true" viewBox="0 0 182 24">
+                <path
+                  fill="#ff96b5"
+                  d="M1 18Q58 1 174 4L152 6 181 7Q72 9 6 21L18 17ZM45 22Q91 9 147 12Q101 13 45 22"
+                /></svg
+            ></em>
+          </h2>
           <div class="switch">
             <button
               v-for="(m, i) in modes"
@@ -140,24 +189,80 @@ function command(windows: boolean) {
         <Example :key="mode" :mode="mode" :line="modes[mode].line" />
       </section>
       <section id="download">
-        <small>02 / Installation</small>
-        <h2>Get 3Yiddish</h2>
-        <div class="switch">
-          <button :aria-pressed="!cli" @click="cli = false">
-            Desktop & Android
-          </button>
-          <button :aria-pressed="cli" @click="cli = true">Terminal</button>
-        </div>
-        <p v-if="!cli && !files.length">
-          The app is in private testing. Downloads for Windows, macOS, Linux and
-          Android will appear here as builds become available.
-        </p>
-        <template v-else>
-          <p v-if="cli">
-            These commands install the standalone CLI. They require access to
-            the latest public CLI release.
+        <div class="install-intro">
+          <small>02 / Installation</small>
+          <h2>
+            Get
+            <em
+              >3Yiddish.<svg aria-hidden="true" viewBox="0 0 58 51">
+                <path
+                  fill="#ffa4bb"
+                  d="M4 33Q11 7 16 3Q21-1 18 9Q14 20 4 33M15 39Q37 13 44 16Q48 20 15 39M23 46Q53 37 54 42Q57 46 23 46"
+                /></svg
+            ></em>
+          </h2>
+          <div class="switch">
+            <button :aria-pressed="!cli" @click="cli = false">
+              Desktop & Android
+            </button>
+            <button :aria-pressed="cli" @click="cli = true">Terminal</button>
+          </div>
+          <p>
+            {{
+              cli
+                ? 'Choose your shell and copy the command to install the standalone CLI.'
+                : files.length
+                  ? 'Choose your platform to download the app.'
+                  : 'Choose the app for a visual workspace, or use the terminal to transcribe files from the command line.'
+            }}
           </p>
-          <template v-else>
+        </div>
+        <div v-if="!cli && !files.length" class="availability">
+          <div class="availability-title">
+            <strong>Desktop &amp; Android</strong><span>Private testing</span>
+          </div>
+          <div class="systems">
+            <div v-for="(title, os) in osNames" :key="os">
+              <svg aria-hidden="true" viewBox="0 0 32 32" fill="currentColor">
+                <path
+                  v-if="os === 'windows'"
+                  d="M3 5 14 3.6V15H3zm13-1.7L29 1.5V15H16zM3 17h11v11.4L3 27zm13 0h13v13.5l-13-1.8z"
+                />
+                <path
+                  v-else-if="os === 'macos'"
+                  d="M17 8c-.4-3.9 3-7 6.5-7C23.2 4.5 20.7 7.9 17 8Zm10.7 3.7c-5.8 3.2-4 10.5.9 12.1-1.1 3-3.8 7.3-6.5 7.2-2 0-3.2-1.3-5.6-1.3S13 31 11.1 31C7.6 31 3 23.6 3 17.3 3 11.4 6.4 8 10.8 8c2.4 0 4 1.4 5.7 1.4 2.1 0 3.4-1.5 6-1.5 2.1 0 4.2 1.2 5.2 3.8Z"
+                />
+                <g
+                  v-else-if="os === 'linux'"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linejoin="round"
+                >
+                  <rect x="2" y="5" width="28" height="22" rx="4" />
+                  <path d="m8 11 5 5-5 5m8 0h8" />
+                </g>
+                <g v-else>
+                  <path
+                    d="M1 24a15 15 0 0 1 30 0ZM7 4l5 8m13-8-5 8"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                  />
+                  <circle cx="9" cy="18" r="1.6" fill="#182546" />
+                  <circle cx="23" cy="18" r="1.6" fill="#182546" />
+                </g>
+              </svg>
+              {{ title }}
+            </div>
+          </div>
+          <div class="release-note">
+            App downloads are still private. Select Terminal for the CLI
+            installer.
+          </div>
+        </div>
+        <div v-else class="downloads">
+          <template v-if="!cli">
             <div class="platforms">
               <button
                 v-for="os in [...new Set(files.map((f) => f.os))]"
@@ -219,12 +324,27 @@ function command(windows: boolean) {
           <p v-if="copied === 'error'" role="status">
             Select the command to copy it manually.
           </p>
-        </template>
-        <p>
-          Hosted transcription uses JTech Forums sign-in and credits. Local
-          processing requires a compatible model.
-        </p>
+        </div>
       </section>
+      <section id="questions">
+        <div>
+          <small>03 / Questions</small>
+          <h2>Before you <em>start.</em></h2>
+          <InkBook />
+        </div>
+        <div class="answers">
+          <details v-for="item in questions" :key="item.title" name="questions">
+            <summary>{{ item.title }}</summary>
+            <p>{{ item.answer }}</p>
+          </details>
+        </div>
+      </section>
+    </main>
+    <div class="shore">
+      <Night />
+      <a href="#top" aria-label="Back to top">↑</a>
+    </div>
+    <div class="base">
       <footer>
         <a href="/" class="brand" aria-label="3Yiddish home"
           ><i
@@ -232,9 +352,10 @@ function command(windows: boolean) {
             :key="src"
             :style="{ maskImage: 'url(' + src + ')' }"
           ></i></a
-        ><a href="/rankings">Contributors</a><a href="/benchmark">Benchmark</a>
+        ><a href="/rankings">Contributors</a><a href="/benchmark">Benchmark</a
+        ><a href="/privacy">Privacy</a><a href="/terms">Terms</a>
       </footer>
-    </main>
+    </div>
   </div>
 </template>
 <style scoped>
@@ -283,10 +404,6 @@ header a,
   gap: 10px;
   padding: 0 16px;
 }
-.terminal span {
-  color: #ff92b0;
-  font: 700 20px monospace;
-}
 .terminal,
 .cta a {
   transition:
@@ -306,35 +423,10 @@ header a,
     transparent
   );
 }
-#download > p {
-  max-width: min(63%, 60ch);
-}
-#download:has(.command):before {
-  display: none;
-}
-#download:before {
-  content: '';
-  position: absolute;
-  inset: 0 0 0 auto;
-  width: 34%;
-  mask: url('../../apps/ui/icons/three.svg') center/auto 54% no-repeat;
-  opacity: 0.72;
-  background: radial-gradient(circle, #96bcff 1.6px, transparent 2px) 0 0 / 8px
-    8px;
-  pointer-events: none;
-}
 small:before {
   content: '✦';
   color: #fa8fab;
   margin-right: 10px;
-}
-@media (max-width: 800px) {
-  #download:before {
-    display: none;
-  }
-  #download > p {
-    max-width: 100%;
-  }
 }
 @media (prefers-reduced-motion: reduce) {
   .terminal,
@@ -401,7 +493,7 @@ h1 {
   font-size: clamp(56px, 7.4vw, 116px);
   text-shadow: 0 4px 30px #0c143580;
 }
-em {
+h2 em {
   font-family: Georgia, 'Liberation Serif', serif;
   font-weight: 400;
   font-style: italic;
@@ -422,7 +514,7 @@ p {
 }
 .pitch p {
   max-width: 535px;
-  margin: 24px auto 32px;
+  margin: clamp(26px, 2.4vw, 42px) auto 32px;
   font-size: clamp(18px, 1.5vw, 22px);
   text-wrap: balance;
   color: #dae4ff;
@@ -494,9 +586,7 @@ button[aria-pressed='true'] {
   background: #abc6ff;
   color: #101a36;
 }
-.command {
-  margin: 25px 0;
-}
+
 .command div {
   background: #121d39;
   border: 1px solid #334267;
@@ -555,20 +645,12 @@ footer .brand {
   }
 }
 @media (max-width: 800px) {
-  #preview {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 32px;
-  }
   .signal {
     gap: 2px;
   }
   .moon {
     top: 12%;
     right: 7%;
-  }
-  h1 em {
-    display: block;
   }
   .pitch {
     margin-top: 52px;
@@ -595,10 +677,6 @@ footer .brand {
   main section {
     padding-block: 56px;
   }
-  .switch button {
-    font-size: 14px;
-    padding-inline: 11px;
-  }
 }
 @media (max-width: 400px) {
   .cta {
@@ -615,6 +693,349 @@ footer .brand {
 @media (prefers-reduced-motion: reduce) {
   .signal i {
     animation: none;
+  }
+}
+#download,
+#questions {
+  display: grid;
+  grid-template-columns: 0.87fr 1.13fr;
+  gap: 7%;
+  align-items: start;
+}
+#download {
+  align-items: center;
+}
+#download > *,
+#questions > * {
+  min-width: 0;
+}
+.install-intro p {
+  max-width: 38ch;
+}
+.switch {
+  width: fit-content;
+  background: #080f25aa;
+  padding: 5px;
+  border: 1px solid #9fb9ff2b;
+  border-radius: 16px;
+  gap: 2px;
+}
+.switch button {
+  background: transparent;
+  padding-inline: 15px;
+  transition:
+    background 0.2s,
+    color 0.2s;
+}
+.switch button:hover {
+  background: #29385a;
+}
+.switch button[aria-pressed='true'] {
+  background: #a9c5ff;
+  color: #0d1730;
+  box-shadow: inset 0 1px #ffffff75;
+}
+.availability,
+.downloads {
+  border-radius: 24px;
+  padding: clamp(20px, 2.6vw, 34px);
+  background:
+    radial-gradient(ellipse at 20% -15%, #40589255, transparent 75%),
+    linear-gradient(135deg, #152241, #0e1831);
+  border: 1px solid #99b7ff44;
+  box-shadow:
+    0 22px 60px #05091966,
+    inset 0 1px #eef4ff14;
+}
+.availability-title,
+.systems > div,
+.answers summary {
+  display: flex;
+  align-items: center;
+}
+.availability-title,
+.answers summary {
+  justify-content: space-between;
+  gap: 12px;
+}
+.availability-title {
+  flex-wrap: wrap;
+}
+.availability-title strong {
+  font-size: 18px;
+  letter-spacing: -0.02em;
+}
+.availability-title span {
+  color: #ffc1d1;
+  font-size: 13px;
+}
+.availability-title span:before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ff8eac;
+  margin: 0 8px 2px 0;
+  box-shadow: 0 0 12px #fc87aa;
+}
+.systems {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  margin: 32px 0;
+}
+.systems > div {
+  flex-direction: column;
+  gap: 12px;
+  color: #cbd9fa;
+  font-size: 14px;
+}
+.systems > div + div {
+  border-left: 1px solid #a5bdf825;
+}
+.systems svg {
+  width: 30px;
+  height: 30px;
+  color: #adcbff;
+}
+.release-note {
+  font-size: 14px;
+  color: #b1c0e2;
+  border-top: 1px solid #aec7ff24;
+  padding-top: 18px;
+  text-wrap: pretty;
+}
+.command {
+  margin: 0;
+}
+.command + .command {
+  margin-top: 24px;
+}
+.command div {
+  flex-wrap: nowrap;
+  background: #080e22;
+}
+.command code {
+  min-width: 0;
+  color: #d0e2ff;
+  line-height: 1.65;
+}
+.command button {
+  padding: 0 12px;
+}
+#questions {
+  border: 0;
+  padding-bottom: 0;
+}
+.answers summary {
+  list-style: none;
+  font-size: clamp(17px, 1.5vw, 20px);
+  font-weight: 550;
+  padding: 22px 0;
+  letter-spacing: -0.02em;
+}
+.answers summary::-webkit-details-marker {
+  display: none;
+}
+.answers summary:after {
+  content: '+';
+  font: 300 26px/1 system-ui;
+  color: var(--accent);
+}
+.answers details[open] summary:after {
+  content: '−';
+}
+.answers details {
+  border-bottom: 1px solid #accaff32;
+}
+.answers summary:hover,
+.answers details[open] summary {
+  color: #b7d1ff;
+}
+.answers p {
+  font-size: 16px;
+  margin: 0 22px 24px 0;
+}
+.shore {
+  isolation: isolate;
+  position: relative;
+  height: clamp(260px, 28vw, 440px);
+  display: grid;
+  place-items: center;
+}
+.shore :deep(.scene) {
+  mask-image: linear-gradient(transparent, #000 56%, #000 92%, transparent);
+  transform: scaleX(-1);
+}
+.shore a {
+  width: 46px;
+  height: 46px;
+  border: 1px solid #abceff66;
+  border-radius: 50%;
+  background: #101d40bf;
+  font-size: 22px;
+  color: #dae8ff;
+  transition: transform 0.25s;
+}
+.shore a:hover {
+  transform: translateY(-4px);
+}
+.base {
+  background: #0c122a;
+}
+footer {
+  width: min(1100px, 88%);
+  margin: auto;
+}
+@media (max-width: 960px) {
+  #preview,
+  #download,
+  #questions {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 28px;
+  }
+  main {
+    max-width: 680px;
+  }
+  main section {
+    padding-block: 58px;
+  }
+  .install-intro p {
+    max-width: none;
+  }
+  #questions h2 {
+    margin-bottom: 0;
+  }
+}
+@media (max-width: 540px) {
+  .switch {
+    width: 100%;
+    flex-wrap: nowrap;
+  }
+  .switch button {
+    flex: 1 0 auto;
+    padding: 0 6px;
+    font-size: 14px;
+  }
+  .systems {
+    margin: 26px -10px;
+  }
+  .systems > div {
+    font-size: 12px;
+  }
+  .systems svg {
+    width: 24px;
+    height: 24px;
+  }
+  .availability-title strong {
+    font-size: 15px;
+  }
+  .availability-title span {
+    font-size: 12px;
+  }
+  .command div {
+    flex-wrap: wrap;
+  }
+  .command button {
+    width: 100%;
+  }
+  .command code {
+    font-size: 13px;
+  }
+  footer {
+    justify-content: center;
+    gap: 14px;
+  }
+  footer .brand {
+    margin: 0;
+  }
+}
+@media (max-width: 370px) {
+  .switch button {
+    font-size: 13px;
+    padding: 0 3px;
+  }
+  .systems > div {
+    font-size: 11px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .switch button,
+  .shore a {
+    transition: none;
+  }
+}
+h2 em {
+  position: relative;
+  white-space: nowrap;
+  display: inline-block;
+}
+h2 em svg {
+  position: absolute;
+  pointer-events: none;
+}
+#preview h2 svg {
+  left: -3%;
+  width: 108%;
+  top: 88%;
+}
+#download h2 svg {
+  width: 0.72em;
+  left: 99%;
+  top: -0.19em;
+  transform: rotate(5deg);
+}
+header nav a {
+  position: relative;
+}
+header nav a::after {
+  content: '';
+  position: absolute;
+  bottom: 1px;
+  left: 0;
+  width: 100%;
+  height: 5px;
+  background: #ff9cb9;
+  mask: url('./brush.svg') center/100% 100%;
+  transform: rotate(-3deg) scaleX(0);
+  transform-origin: left;
+}
+header nav a:is(:hover, :focus-visible)::after {
+  transform: rotate(-3deg) scaleX(1);
+}
+header .terminal {
+  position: relative;
+  isolation: isolate;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  font-weight: 720;
+  padding: 0 23px;
+  color: #0c1934;
+  gap: 8px;
+}
+header .terminal::before {
+  content: '';
+  position: absolute;
+  inset: -1px -4px;
+  z-index: -1;
+  background: linear-gradient(105deg, #94bdff, #d7deff 80%, #edccff);
+  mask: url('./brush.svg') center/100% 100% no-repeat;
+  transform: rotate(-1deg);
+}
+header .terminal:hover::before {
+  background: #f2daee;
+  transform: rotate(1deg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  header .terminal::before,
+  header nav a::after {
+    transition: transform 0.24s ease-out;
+  }
+}
+@media (max-width: 400px) {
+  header .terminal {
+    padding: 0 15px;
   }
 }
 </style>

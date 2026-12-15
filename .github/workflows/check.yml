@@ -11,6 +11,24 @@ jobs:
     uses: ./.github/workflows/version.yml
     with:
       scope: check
+  backend:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Broker worker tests
+        run: cd broker && node --test test.mjs
+      - name: Scanner unit tests
+        run: python3 -m unittest discover -s broker/scanner -p 'test_*.py'
+      - name: Runpod worker unit tests
+        run: python3 -m unittest discover -s deploy/runpod-worker -p 'test_*.py'
   client:
     needs: version
     strategy:
@@ -91,7 +109,7 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
-      - if: runner.os == 'Linux' && hashFiles('broker/test.mjs') != ''
+      - if: runner.os == 'Linux'
         name: Check login Worker offline
         run: node --test broker/test.mjs
       - if: runner.os == 'Linux'

@@ -119,7 +119,7 @@ enum Update {
     LiveChunk {
         generation: u64,
         kind: live::LiveChunkKind,
-        result: Result<Value, String>,
+        result: Result<Value>,
         audio_ms: u64,
         took_ms: u64,
     },
@@ -720,13 +720,11 @@ pub async fn run_interactive(
                     let result =
                         match tokio::task::spawn_blocking(move || crate::asr::wav(&pcm)).await {
                             Ok(Ok(wav)) => match host {
-                                Some(h) => h.chunk(wav, kind).await.map_err(|e| e.to_string()),
-                                None => transcribe_wav(&client, &base, wav, None)
-                                    .await
-                                    .map_err(|e| e.to_string()),
+                                Some(h) => h.chunk(wav, kind).await,
+                                None => transcribe_wav(&client, &base, wav, None).await,
                             },
-                            Ok(Err(e)) => Err(e.to_string()),
-                            Err(e) => Err(format!("Cannot encode live chunk: {e}")),
+                            Ok(Err(e)) => Err(e),
+                            Err(e) => Err(anyhow::anyhow!("Cannot encode live chunk: {e}")),
                         };
                     let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if done_tx

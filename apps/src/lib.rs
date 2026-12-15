@@ -1394,11 +1394,16 @@ impl State {
         let Some(result) = capture.poll() else { return };
         match result {
             Ok(response) => {
-                let full = capture.complete(response["text"].as_str().unwrap_or_default());
-                if u.get_reader() {
-                    self.reader.revise(full, &response);
+                if response["skipped"].as_bool().unwrap_or(false) {
+                    capture.request = None;
+                    capture.live.in_flight = false;
                 } else {
-                    u.set_caption(full.into());
+                    let full = capture.complete(response["text"].as_str().unwrap_or_default());
+                    if u.get_reader() {
+                        self.reader.revise(full, &response);
+                    } else {
+                        u.set_caption(full.into());
+                    }
                 }
                 self.pump_live(u);
             }
@@ -1408,9 +1413,21 @@ impl State {
                 u.set_recording(false);
                 self.archive_live(u);
                 if error.is::<client::SessionExpired>() {
-                    self.balance.expired(u);
+                    if !self.balance.expired(u) {
+                        u.warn(error.to_string().into());
+                    }
+                } else if let Some(issue) = error.downcast_ref::<client::PaidIssue>() {
+                    if matches!(
+                        issue,
+                        client::PaidIssue::SignIn
+                            | client::PaidIssue::Unconfirmed { sign_in: true, .. }
+                    ) {
+                        self.balance.show(u, None);
+                    }
+                    self.job_after_login = paid_issue(u, issue, None);
+                } else {
+                    u.warn(error.to_string().into());
                 }
-                u.warn(error.to_string().into());
             }
         }
     }
@@ -3618,12 +3635,15 @@ fn hosted_dialogs_preserve_unsent_input() -> Result<()> {
     assert_eq!(u.get_actions().row_data(0).unwrap(), "Choose ZIP");
     close(&u);
     assert!(visible_answer(&u).is_empty());
-    panel(&u, "Credits", "", "", &["Credit history", "Account"]);
-    assert!(balance.expired(&u));
-    assert_eq!(u.get_panel(), "JTech Forums");
-    assert_eq!(
-        u.get_actions().row_data(0).unwrap(),
-        "Log in with JTech Forums"
-    );
+    for open_panel in ["", "Devices", "Hosted privacy", "Credits"] {
+        panel(&u, open_panel, "", "", &[]);
+        assert!(balance.expired(&u));
+        assert_eq!(u.get_panel(), "JTech Forums");
+        assert_eq!(
+            u.get_actions().row_data(0).unwrap(),
+            "Log in with JTech Forums"
+        );
+        close(&u);
+    }
     Ok(())
 }

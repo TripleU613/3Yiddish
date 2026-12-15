@@ -165,25 +165,46 @@ pub(super) fn apply(
             {
                 match result {
                     Ok(value) => {
-                        let gpu_fallback = value["gpu_fallback"].as_bool().unwrap_or(false);
-                        let srv_took = value["took_ms"].as_u64().unwrap_or(took_ms);
-                        let srv_audio = value["audio_ms"].as_u64().unwrap_or(audio_ms);
-                        let text = value["text"].as_str().unwrap_or_default().trim().to_owned();
-                        if let Some(live) = &mut state.live {
-                            live.record_result(kind, &text, srv_audio, srv_took, gpu_fallback);
+                        if value["skipped"].as_bool().unwrap_or(false) {
+                            if let Some(live) = &mut state.live {
+                                live.in_flight = false;
+                            }
+                        } else {
+                            let gpu_fallback = value["gpu_fallback"].as_bool().unwrap_or(false);
+                            let srv_took = value["took_ms"].as_u64().unwrap_or(took_ms);
+                            let srv_audio = value["audio_ms"].as_u64().unwrap_or(audio_ms);
+                            let text = value["text"].as_str().unwrap_or_default().trim().to_owned();
+                            if let Some(live) = &mut state.live {
+                                live.record_result(kind, &text, srv_audio, srv_took, gpu_fallback);
+                            }
+                            if gpu_fallback && state.notice.is_empty() {
+                                state.notice = "GPU unavailable — switched to CPU.".into();
+                            }
+                            sync_live_bubble(state);
                         }
-                        if gpu_fallback && state.notice.is_empty() {
-                            state.notice = "GPU unavailable — switched to CPU.".into();
-                        }
-                        sync_live_bubble(state);
                     }
                     Err(error) => {
+                        let expired = error.is::<three_yiddish_client::SessionExpired>()
+                            || matches!(
+                                error.downcast_ref::<three_yiddish_client::PaidIssue>(),
+                                Some(
+                                    three_yiddish_client::PaidIssue::SignIn
+                                        | three_yiddish_client::PaidIssue::Unconfirmed {
+                                            sign_in: true,
+                                            ..
+                                        }
+                                )
+                            );
                         if state.live_host.is_some() {
                             archive_live(state);
                         } else if let Some(live) = &mut state.live {
                             live.in_flight = false;
                         }
-                        state.notice = plain_alert(&error);
+                        if expired && state.hub.enabled && !state.hub.opened() {
+                            hub::choose(state, hub::Action::Account);
+                        }
+                        state.notice = plain_alert(&error.to_string());
+                        state.notice_since = None;
                     }
                 }
             }

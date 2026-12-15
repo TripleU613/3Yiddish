@@ -691,7 +691,7 @@ pub fn decode(bytes: Vec<u8>) -> Result<Vec<f32>> {
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .context("Unsupported audio codec; use WAV, MP3, FLAC, OGG/Opus, WebM or M4A")?;
     let (mut mono, mut rate, mut buf) = (Vec::new(), 0u32, Vec::<f32>::new());
-    while let Some(packet) = format.next_packet()? {
+    while let Some(packet) = next_packet(format.as_mut(), !mono.is_empty())? {
         if packet.track_id != id {
             continue;
         }
@@ -739,7 +739,7 @@ fn decode_opus(
         .context("Failed to initialize Opus decoder")?;
     let mut pcm = vec![0.0f32; decoder.max_frame_size_per_channel() * channels];
     let mut mono = Vec::new();
-    while let Some(packet) = format.next_packet()? {
+    while let Some(packet) = next_packet(format.as_mut(), !mono.is_empty())? {
         if packet.track_id != id || packet.data.is_empty() {
             continue;
         }
@@ -766,6 +766,21 @@ fn decode_opus(
         bail!("Audio could not be decoded");
     }
     Ok(mono)
+}
+
+fn next_packet(
+    format: &mut dyn symphonia::core::formats::FormatReader,
+    has_pcm: bool,
+) -> Result<Option<symphonia::core::packet::Packet>> {
+    match format.next_packet() {
+        Ok(packet) => Ok(packet),
+        Err(symphonia::core::errors::Error::IoError(err))
+            if err.kind() == std::io::ErrorKind::UnexpectedEof && has_pcm =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Resample to 16 kHz: windowed-sinc low-pass when downsampling, then linear interpolation.
@@ -963,6 +978,10 @@ mod tests {
         );
         assert!(pcm.iter().map(|s| s.abs()).fold(0.0, f32::max) > 0.3);
         assert_eq!(decode(wav(&pcm).unwrap()).unwrap().len(), pcm.len());
+        let wav_bytes = wav(&pcm).unwrap();
+        let truncated_wav = decode(wav_bytes[..wav_bytes.len() - 500].to_vec())
+            .expect("truncated WAV with decoded audio should succeed");
+        assert!(!truncated_wav.is_empty() && truncated_wav.len() < pcm.len());
         assert!(decode(b"not audio".to_vec()).is_err());
     }
 

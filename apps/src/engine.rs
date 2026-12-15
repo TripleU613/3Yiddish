@@ -48,13 +48,21 @@ impl State {
                 "",
                 &["Diagnostics", "Compute settings", "Stop engine"],
             );
-        } else {
+        } else if companion().is_ok() {
             panel(
                 u,
                 "On-device AI",
                 "Run speech recognition on this device or connect to a service on port 8793.",
                 "",
                 &["Start engine", "Use running service", "Compute settings"],
+            );
+        } else {
+            panel(
+                u,
+                "On-device AI",
+                "Connect to a local service on port 8793. Hosted works without the local engine.",
+                "",
+                &["Use running service", "Compute settings"],
             );
         }
     }

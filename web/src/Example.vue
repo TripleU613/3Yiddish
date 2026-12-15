@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import Night from './Night.vue'
 
 const props = defineProps<{ mode: number; line: string }>()
@@ -11,12 +11,32 @@ const selected = computed(() =>
     Math.floor((cursor.value * words.value.length) / 100),
   ),
 )
+const playing = ref(false)
+let timer: number | undefined
+function pause() {
+  window.clearInterval(timer)
+  playing.value = false
+}
+function selectWord(index: number) {
+  pause()
+  cursor.value = Math.ceil((100 * index) / words.value.length)
+}
+function togglePreview() {
+  if (playing.value) return pause()
+  if (cursor.value >= 100) cursor.value = 0
+  playing.value = true
+  timer = window.setInterval(() => {
+    cursor.value = Math.min(100, cursor.value + 1)
+    if (cursor.value === 100) pause()
+  }, words.value.length * 6)
+}
+onUnmounted(pause)
 </script>
 <template>
   <div class="sample" :class="{ live: mode === 2 }">
     <Night v-if="mode === 2" />
     <div class="bar">
-      <span class="light"></span>English example
+      <span class="light"></span>Text preview
       <span class="type">{{
         ['Voice note', 'English translation', 'Live Reader'][mode]
       }}</span>
@@ -27,37 +47,62 @@ const selected = computed(() =>
         :key="i"
         :class="{ current: i === selected }"
         :aria-pressed="i === selected"
-        @click="cursor = Math.ceil((100 * i) / words.length)"
+        @click="selectWord(i)"
       >
         {{ word }}
       </button>
     </p>
-    <label class="wave">
-      <span
-        v-for="n in 72"
-        :key="n"
-        :class="{ lit: n <= ((selected + 1) * 72) / words.length }"
-        :style="{
-          height:
-            4 +
-            Math.abs(
-              Math.sin(n * 0.14) * Math.cos(n * 0.39) * Math.sin(n * 0.0436),
-            ) *
-              57 +
-            'px',
-        }"
-      ></span>
-      <input
-        type="range"
-        min="0"
-        max="100"
-        v-model.number="cursor"
-        aria-label="Explore the sample transcript"
-        :aria-valuetext="words[selected]"
-      />
-    </label>
+    <div class="track">
+      <button
+        class="run"
+        :aria-label="
+          playing ? 'Pause word highlighting' : 'Animate word highlighting'
+        "
+        :title="playing ? 'Pause' : 'Animate words'"
+        @click="togglePreview"
+      >
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          width="21"
+          height="21"
+          fill="currentColor"
+        >
+          <path v-if="playing" d="M5 4h5v16H5zm9 0h5v16h-5z" />
+          <path
+            v-else
+            d="M6 4.8a1 1 0 0 1 1.5-.9l12 7.2a1 1 0 0 1 0 1.8l-12 7.2a1 1 0 0 1-1.5-.9z"
+          />
+        </svg>
+      </button>
+      <label class="wave">
+        <span
+          v-for="n in 72"
+          :key="n"
+          :class="{ lit: n <= (cursor * 72) / 100 }"
+          :style="{
+            height:
+              4 +
+              Math.abs(
+                Math.sin(n * 0.14) * Math.cos(n * 0.39) * Math.sin(n * 0.0436),
+              ) *
+                57 +
+              'px',
+          }"
+        ></span>
+        <input
+          type="range"
+          @input="pause"
+          min="0"
+          max="100"
+          v-model.number="cursor"
+          aria-label="Explore the sample transcript"
+          :aria-valuetext="words[selected]"
+        />
+      </label>
+    </div>
     <div class="bar caption">
-      <span>Drag the waveform or select a word</span
+      <span>Drag the waveform or tap a word</span
       ><span>{{ selected + 1 }} / {{ words.length }}</span>
     </div>
   </div>
@@ -114,6 +159,8 @@ const selected = computed(() =>
   gap: 0 4px;
 }
 .words button {
+  isolation: isolate;
+  position: relative;
   font: 500 clamp(22px, 2.15vw, 31px)/1.25 system-ui;
   letter-spacing: -0.04em;
   color: #e4eeff;
@@ -123,16 +170,42 @@ const selected = computed(() =>
 }
 .words button:hover,
 .words .current {
-  color: #acc9ff;
-  background: #8ab5ff25;
+  color: #101a37;
+}
+.words .current::before,
+.words button:hover::before {
+  content: '';
+  position: absolute;
+  inset: 0 -3px;
+  z-index: -1;
+  background: linear-gradient(105deg, #9cbfff, #cfdaff);
+  mask: url('./brush.svg') center/100% 100% no-repeat;
+  transform: rotate(-2deg);
 }
 .live .current {
-  color: white;
   font-weight: 700;
   transform: translateY(-4px);
   text-shadow: 0 0 16px #89b4ff;
 }
+.track {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.run {
+  flex: none;
+  width: 44px;
+  padding: 0;
+  border-radius: 50%;
+  background: #a9c6ff;
+  color: #0e1a35;
+}
+.run:hover {
+  background: #d0dfff;
+  color: #0d1840;
+}
 .wave {
+  flex: 1;
   display: flex;
   position: relative;
   align-items: center;
@@ -170,6 +243,9 @@ const selected = computed(() =>
 @media (max-width: 400px) {
   .bar {
     font-size: 11px;
+  }
+  .track {
+    gap: 10px;
   }
   .wave {
     gap: 1px;

@@ -62,6 +62,11 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
             ("speech_en", "true", "999"),
             ("stt", "true", "1000"),
             ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
+            ("stt", "true", "1000"),
         ]
         .into_iter();
         for (route, status, reply) in [
@@ -72,7 +77,7 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
             (
                 "POST /api/v1/auth/exchange",
                 200,
-                r#"{"token":"3y_tok_demo"}"#,
+                r#"{"token":"3y_tok_fixture"}"#,
             ),
             (
                 "GET /api/v1/credits",
@@ -132,6 +137,27 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
                 r#"{"status":"completed","text":"שלום"}"#,
             ),
             ("POST /api/v1/live/chunk", 503, ""),
+            (
+                "POST /api/v1/live/chunk",
+                402,
+                "Insufficient credits. Earn credits in Contribute.",
+            ),
+            (
+                "POST /api/v1/live/chunk",
+                429,
+                "Daily audio limit (15 min/day) reached.",
+            ),
+            (
+                "POST /api/v1/live/chunk",
+                503,
+                "Live hosted engine is not ready yet. No credits charged.",
+            ),
+            (
+                "POST /api/v1/live/chunk",
+                503,
+                "Live hosted engine is busy or paused. No credits charged.",
+            ),
+            ("POST /api/v1/live/chunk", 401, ""),
             (
                 "POST /api/v1/transcribe",
                 202,
@@ -286,7 +312,7 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
                     assert_eq!(v["platform"], "android");
                     let code = expected_login.next().unwrap();
                     assert_eq!(v["code"], code);
-                    expected_bearer = if code == "once" { "demo" } else { code };
+                    expected_bearer = if code == "once" { "fixture" } else { code };
                     if code == "once" {
                         assert_eq!(v["state"], params["state"]);
                         let hash = Sha256::digest(v["verifier"].as_str().unwrap().as_bytes());
@@ -356,7 +382,7 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
                 assert!(error.to_string().contains(expected));
             }
             let saved = login.finish(&code, |value| async move {
-                assert_eq!(value, "3y_tok_demo");
+                assert_eq!(value, "3y_tok_fixture");
                 Ok(())
             }).await?;
             let hosted = Hosted::new(saved)?.with_home(home.path());
@@ -393,6 +419,22 @@ fn broker_credits_jobs_and_contributions() -> Result<()> {
             let local = LocalService::loopback()?;
             assert_eq!(dictate_audio(Some(&hosted),&local,clip()).await?, "שלום");
             assert!(dictate_audio(Some(&hosted),&local,clip()).await.unwrap_err().to_string().contains("503"));
+            let live_err = || hosted.live_chunk("live.wav", clip(), false, true, None);
+            assert!(matches!(
+                live_err().await.unwrap_err().downcast::<PaidIssue>().unwrap(),
+                PaidIssue::Credits
+            ));
+            assert!(matches!(
+                live_err().await.unwrap_err().downcast::<PaidIssue>().unwrap(),
+                PaidIssue::AudioLimit(15)
+            ));
+            let offline = live_err().await.unwrap_err().downcast::<PaidIssue>().unwrap();
+            assert!(matches!(offline, PaidIssue::Offline { refunded: false }));
+            assert!(offline.to_string().contains("No credits were charged"));
+            let paused = live_err().await.unwrap_err().downcast::<PaidIssue>().unwrap();
+            assert!(matches!(paused, PaidIssue::Paused));
+            assert!(paused.to_string().contains("No credits were charged"));
+            assert!(live_err().await.is_err_and(|e| e.is::<SessionExpired>()));
             assert_eq!(
                 hosted
                     .transcribe("sample.wav", wav::sample(48_000, 1, 48_000), false, false)

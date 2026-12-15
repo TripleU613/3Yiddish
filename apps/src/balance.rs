@@ -44,7 +44,11 @@ impl Balance {
     pub(super) fn expired(&mut self, u: &AppWindow) -> bool {
         self.show(u, None);
         // Never replace a draft, contribution form or unrelated dialog.
-        if matches!(u.get_panel().as_str(), "Credits" | "JTech Forums") {
+        if matches!(
+            u.get_panel().as_str(),
+            "" | "Account" | "Credits" | "JTech Forums" | "Devices" | "Hosted privacy"
+        ) && u.get_answer().is_empty()
+        {
             panel(
                 u,
                 "JTech Forums",

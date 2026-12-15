@@ -57,7 +57,7 @@ pub const TERMINAL_SHARING: &str = "What you transcribe here, your recordings an
     app wrote, is sent to 3Yiddish with technical facts: app and model version, operating \
     system, GPU or CPU, how long it took, and errors. No name or computer id goes with it. It \
     is kept privately and used to test, and maybe later to improve, Yiddish speech to text.";
-pub const MODEL: &str = "3Yiddish Frontier v3 — MameLoshn";
+pub const MODEL: &str = "3Yiddish Frontier v4 — MameLoshn";
 const API: &str = "https://yiddish.tripleu.org/api";
 pub const ZIP_LIMIT: u64 = 250 * 1024 * 1024;
 pub const LIVE_LIMIT: usize = 2 * 1024 * 1024;
@@ -195,7 +195,7 @@ impl std::fmt::Display for PaidIssue {
                 f,
                 "Hosted transcription and translation are unavailable. Try again later or choose a local service."
             ),
-            Self::Paused => f.write_str("Hosted processing is paused. Try again later or choose Local."),
+            Self::Paused => f.write_str("Hosted processing is paused. No credits were charged. Try again later or choose Local."),
             Self::Capacity => f.write_str("Hosted processing has reached its daily capacity. Try again after midnight UTC or choose Local."),
             Self::AudioLimit(minutes) => write!(f, "This recording would exceed your {minutes}-minute daily limit. Choose a shorter clip or use Local. The limit resets at midnight UTC."),
             Self::RateLimited => f.write_str("Too many hosted requests. Wait before trying again."),
@@ -324,13 +324,15 @@ async fn paid_result(r: Response, job: Option<&str>) -> Result<Value> {
                 bail!(PaidIssue::AudioLimit(minutes));
             }
             let issue = match message {
-                "Hosted inference is not ready yet. No credits charged." => {
+                "Hosted inference is not ready yet. No credits charged."
+                | "Live hosted engine is not ready yet. No credits charged." => {
                     PaidIssue::Offline { refunded: false }
                 }
                 "Hosted inference is not ready yet. Full credits refunded." => {
                     PaidIssue::Offline { refunded: true }
                 }
-                "Hosted inference is temporarily paused." => PaidIssue::Paused,
+                "Hosted inference is temporarily paused."
+                | "Live hosted engine is busy or paused. No credits charged." => PaidIssue::Paused,
                 "Daily hosted capacity reached. Try again tomorrow or run locally." => {
                     PaidIssue::Capacity
                 }
@@ -861,12 +863,20 @@ impl Hosted {
             "file",
             multipart::Part::bytes(bytes).file_name(name.to_owned()),
         );
-        let value = request(
+        let r = execute(
             self.post("live/chunk")
                 .timeout(Duration::from_secs(30))
                 .multipart(form),
         )
-        .await?;
+        .await
+        .map_err(|_| unconfirmed(None, "Connection interrupted."))?;
+        let value = match paid_result(r, None).await {
+            Ok(v) => v,
+            Err(e) if matches!(e.downcast_ref::<PaidIssue>(), Some(PaidIssue::SignIn)) => {
+                bail!(SessionExpired)
+            }
+            Err(e) => return Err(e),
+        };
         ensure!(
             value["status"] == "completed" && value["text"].is_string(),
             "Incomplete hosted live transcript"
