@@ -80,7 +80,7 @@ async function copy(text: string) {
 function command(windows: boolean) {
   const path = cli.value
     ? 'https://github.com/TripleU613/3Yiddish/releases/latest/download/install'
-    : 'https://yiddish.tripleu.org/install-app'
+    : 'https://3yiddish.tripleu.org/install-app'
   return windows
     ? 'irm ' + path + '.ps1 | iex'
     : 'curl -fsSL ' + path + '.sh | sh'

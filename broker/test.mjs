@@ -703,22 +703,31 @@ test("static site assets serve homepage, /rankings, /benchmark, and exact files 
     },
   };
   for (const path of ["/", "/rankings", "/rankings/", "/benchmark", "/benchmark/"]) {
-    const r = await worker.fetch(new Request(`https://yiddish.tripleu.org${path}`), env);
+    const r = await worker.fetch(new Request(`https://3yiddish.tripleu.org${path}`), env);
     assert.equal(r.status, 200, path);
     assert.ok((await r.text()).includes("<div id=app>"));
   }
-  const js = await worker.fetch(new Request("https://yiddish.tripleu.org/assets/index.js"), env);
+  const js = await worker.fetch(new Request("https://3yiddish.tripleu.org/assets/index.js"), env);
   assert.equal(js.status, 200);
   // Unavailable installer scripts and unknown paths MUST return 404, NEVER SPA HTML!
   for (const path of ["/install-app.sh", "/install-app.ps1", "/nope"]) {
-    const r = await worker.fetch(new Request(`https://yiddish.tripleu.org${path}`), env);
+    const r = await worker.fetch(new Request(`https://3yiddish.tripleu.org${path}`), env);
     assert.equal(r.status, 404, path);
   }
   // When an installer script IS bundled, serve it as text/plain
   files.set("/install-app.sh", { body: "#!/bin/sh\necho ok\n", ct: "application/x-sh" });
-  const sh = await worker.fetch(new Request("https://yiddish.tripleu.org/install-app.sh"), env);
+  const sh = await worker.fetch(new Request("https://3yiddish.tripleu.org/install-app.sh"), env);
   assert.equal(sh.status, 200);
   assert.equal(sh.headers.get("content-type"), "text/plain; charset=utf-8");
+  // Legacy yiddish.tripleu.org redirects browser/installer visits 301 -> 3yiddish.tripleu.org
+  const redir = await worker.fetch(new Request("https://yiddish.tripleu.org/rankings?w=week"), env);
+  assert.equal(redir.status, 301);
+  assert.equal(redir.headers.get("location"), "https://3yiddish.tripleu.org/rankings?w=week");
+  // Legacy /send & /log POST routes forward internally via RELAY service binding
+  const relayEnv = { ...env, RELAY: { fetch: async req => new Response("relayed:" + new URL(req.url).pathname, { status: 202 }) } };
+  const relayRes = await worker.fetch(new Request("https://3yiddish.tripleu.org/send", { method: "POST", body: "{}" }), relayEnv);
+  assert.equal(relayRes.status, 202);
+  assert.equal(await relayRes.text(), "relayed:/send");
 });
 
 test("JTech-gated local model download enforces auth, trust level, pause, 30d cap, signed URL & HTTP Range resume", async () => {
@@ -1169,7 +1178,7 @@ test("frozen user upload-url 403, malformed base64 sso 400, and /privacy /terms 
     },
   };
   for (const path of ["/privacy", "/privacy/", "/terms", "/terms/"]) {
-    const r = await worker.fetch(new Request(`https://yiddish.tripleu.org${path}`), spaEnv);
+    const r = await worker.fetch(new Request(`https://3yiddish.tripleu.org${path}`), spaEnv);
     assert.equal(r.status, 200, path);
   }
 });

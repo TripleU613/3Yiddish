@@ -58,7 +58,7 @@ pub const TERMINAL_SHARING: &str = "What you transcribe here, your recordings an
     system, GPU or CPU, how long it took, and errors. No name or computer id goes with it. It \
     is kept privately and used to test, and maybe later to improve, Yiddish speech to text.";
 pub const MODEL: &str = "3Yiddish Frontier v4 — MameLoshn";
-const API: &str = "https://yiddish.tripleu.org/api";
+const API: &str = "https://3yiddish.tripleu.org/api";
 pub const ZIP_LIMIT: u64 = 250 * 1024 * 1024;
 pub const LIVE_LIMIT: usize = 2 * 1024 * 1024;
 pub const LIMIT: u64 = 25 * 1024 * 1024;

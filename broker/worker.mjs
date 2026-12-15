@@ -14,7 +14,9 @@ import { createPresignedR2GetUrl, createPresignedR2PutUrl } from "./src/r2_sign.
 import { applyZeroHarmWatermark, deriveWatermarkBits } from "./src/watermark.mjs";
 import { enqueueAdminWebhook } from "./src/webhooks.mjs";
 
-const origin = "https://yiddish.tripleu.org";
+const PRIMARY_ORIGIN = "https://3yiddish.tripleu.org";
+const LEGACY_ORIGIN = "https://yiddish.tripleu.org";
+const ALLOWED_ORIGINS = new Set([PRIMARY_ORIGIN, LEGACY_ORIGIN]);
 const base = "/api/v1/";
 const AUDIO_LIMIT_BYTES = 25 * 1024 * 1024;
 const ZIP_LIMIT_BYTES = 250 * 1024 * 1024;
@@ -78,7 +80,7 @@ function parseAllowedOwnerIds(env) {
 
 function allowed(platform, target) {
   if (platform === "android") return target === "threeyiddish://auth/callback";
-  if (platform === "web") return target === origin + "/auth/callback";
+  if (platform === "web") return target === PRIMARY_ORIGIN + "/auth/callback" || target === LEGACY_ORIGIN + "/auth/callback";
   if (platform !== "desktop" && platform !== "cli") return false;
   const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{3,4})\/callback$/.exec(target);
   return !!match && +match[1] >= 1024 && +match[1] <= 65535;
@@ -405,8 +407,23 @@ async function finalizeCompletedJob(env, sql, job, user, output, now, { rawAudio
 
 async function broker(request, env, ctx) {
   const url = new URL(request.url);
-  if (url.origin !== origin) return error(404, "Not found");
+  if (!ALLOWED_ORIGINS.has(url.origin)) return error(404, "Not found");
+  const reqOrigin = url.origin;
   if (!url.pathname.startsWith(base)) {
+    // Forward legacy local-sharing relay endpoints (/send, /log) internally to 3yiddish-contribute
+    if (request.method === "POST" && (url.pathname === "/send" || url.pathname === "/log")) {
+      if (env.RELAY && typeof env.RELAY.fetch === "function") {
+        return await env.RELAY.fetch(request);
+      }
+      return error(503, "Contribution relay unavailable.");
+    }
+    // Redirect browser/installer visits from legacy yiddish.tripleu.org to primary 3yiddish.tripleu.org
+    if (reqOrigin === LEGACY_ORIGIN && (request.method === "GET" || request.method === "HEAD")) {
+      return new Response(null, {
+        status: 301,
+        headers: { ...headers, Location: `${PRIMARY_ORIGIN}${url.pathname}${url.search}` },
+      });
+    }
     if (env.ASSETS && typeof env.ASSETS.fetch === "function" && (request.method === "GET" || request.method === "HEAD")) {
       const p = url.pathname;
       if (p.startsWith("/__")) return error(404, "Not found");
@@ -421,7 +438,7 @@ async function broker(request, env, ctx) {
         p === "/terms" ||
         p === "/terms/"
       ) {
-        return await env.ASSETS.fetch(new Request(`${origin}/index.html`, request));
+        return await env.ASSETS.fetch(new Request(`${PRIMARY_ORIGIN}/index.html`, request));
       }
       const assetRes = await env.ASSETS.fetch(request);
       if (assetRes.status !== 404) {
@@ -651,7 +668,8 @@ async function broker(request, env, ctx) {
       const state = param("state"), challenge = param("challenge");
       if (!allowed(platform, target) || !isHex(state, 32) || !isHex(challenge)) return invalid();
       const nonce = hex(random());
-      const payload = new URLSearchParams({ nonce, return_sso_url: origin + base + "auth/jtech/callback" });
+      const ssoOrigin = String(env.SSO_CALLBACK_ORIGIN || LEGACY_ORIGIN).replace(/\/+$/, "");
+      const payload = new URLSearchParams({ nonce, return_sso_url: ssoOrigin + base + "auth/jtech/callback" });
       const sso = btoa(payload.toString());
       const sig = hex(await crypto.subtle.sign("HMAC", key, encoder.encode(sso)));
       const provider = new URL("https://jtechforums.org/session/sso_provider");
@@ -1103,7 +1121,7 @@ async function broker(request, env, ctx) {
       const signSecret = env.MODEL_SIGN_SECRET || env.EPHEMERAL_FETCH_SECRET;
       if (!signSecret) return error(503, "Model signing secret not configured.");
       const sig = await hmacHex(signSecret, `model:v4:${user.jtech_user_id}:${expiresAt}`);
-      downloadUrl = `${origin}${base}models/v4/file?uid=${user.jtech_user_id}&exp=${expiresAt}&sig=${sig}`;
+      downloadUrl = `${reqOrigin}${base}models/v4/file?uid=${user.jtech_user_id}&exp=${expiresAt}&sig=${sig}`;
     }
 
     await sql(
@@ -1410,7 +1428,7 @@ async function broker(request, env, ctx) {
     if (mode !== "translate" && r2Key && env.EPHEMERAL_FETCH_SECRET) {
       const expStr = String(now + 900);
       const sig = await hmacHex(env.EPHEMERAL_FETCH_SECRET, `${jobId}:${expStr}`);
-      audioUrl = `${origin}${base}internal/ephemeral/${jobId}?exp=${expStr}&sig=${sig}`;
+      audioUrl = `${reqOrigin}${base}internal/ephemeral/${jobId}?exp=${expStr}&sig=${sig}`;
     }
 
     const dispatchInput =
@@ -1722,7 +1740,7 @@ async function broker(request, env, ctx) {
       const expStr = String(now + 1200);
       const lenStr = String(bytes);
       const sig = await hmacHex(env.EPHEMERAL_FETCH_SECRET, `zip:${submissionId}:${expStr}:${lenStr}`);
-      uploadUrl = `${origin}${base}contribute/upload/${submissionId}?exp=${expStr}&len=${lenStr}&sig=${sig}`;
+      uploadUrl = `${reqOrigin}${base}contribute/upload/${submissionId}?exp=${expStr}&len=${lenStr}&sig=${sig}`;
     }
     if (!uploadUrl) return error(503, "ZIP upload storage not configured yet.");
     await sql(

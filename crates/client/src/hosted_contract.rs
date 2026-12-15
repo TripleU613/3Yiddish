@@ -18,7 +18,7 @@ pub(super) fn loopback(builder: RequestBuilder) -> Result<RequestBuilder> {
     let url = request.url_mut();
     ensure!(matches!(
         url.host_str(),
-        Some("yiddish.tripleu.org" | "storage.invalid" | "fixture.r2.cloudflarestorage.com")
+        Some("3yiddish.tripleu.org" | "yiddish.tripleu.org" | "storage.invalid" | "fixture.r2.cloudflarestorage.com")
     ));
     ensure!(url.scheme() == "https");
     let addr = SERVER.get().context("No local test server")?;

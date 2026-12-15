@@ -9,7 +9,7 @@ const server = createServer(async (req, res) => {
   try {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const request = new Request("https://yiddish.tripleu.org" + req.url, {
+    const request = new Request("https://3yiddish.tripleu.org" + req.url, {
       method: req.method,
       headers: req.headers,
       body: chunks.length ? Buffer.concat(chunks) : undefined

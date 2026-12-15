@@ -1,11 +1,18 @@
-# 3Yiddish Hosted Broker (`yiddish.tripleu.org`)
+# 3Yiddish Hosted Broker (`3yiddish.tripleu.org`)
 
-The Cloudflare Worker at `yiddish.tripleu.org` (`three-yiddish-login`) handles
+The Cloudflare Worker at `3yiddish.tripleu.org` (`three-yiddish-login`) handles
 JTech Forums DiscourseConnect auth, device session rotation, double-entry
 credits, hosted inference dispatch, 64-bit zero-harm watermarking, community
-contributions, opt-in telemetry, public rankings, and the double-gated
-admin API. Its D1 database is `three-yiddish-login` (`DB` binding).
-The separate contribution relay at `3yiddish.tripleu.org` is untouched.
+contributions, opt-in telemetry, public rankings, and the agent-ready
+admin API & webhooks. Its D1 database is `three-yiddish-login` (`DB` binding).
+
+- Legacy `yiddish.tripleu.org` stays attached for backward-compatible `/api/v1/*`
+  calls and the JTech DiscourseConnect callback (`SSO_CALLBACK_ORIGIN`,
+  defaulting to `https://yiddish.tripleu.org` until `3yiddish.tripleu.org` is
+  added to JTech Forums `discourse_connect_provider_secrets`), while browser
+  visits `301`-redirect to `https://3yiddish.tripleu.org`.
+- Legacy local-sharing `POST /send` and `POST /log` forward internally to the
+  untouched `3yiddish-contribute` Worker via the `RELAY` Service Binding.
 
 ## Local checks
 
