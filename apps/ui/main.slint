@@ -840,14 +840,15 @@ component FlyingWord inherits Rectangle {
     in property <string> family;
     in property <length> size;
     in property <float> lift;
-    clip: true;
-    visible: self.width > 5px && word != "";
+    in property <float> fade: 1;
+    visible: self.width > 5px && self.fade > 0.01 && word != "";
     measure := Text { visible: false; text: root.word; font-family: root.family; font-size: 64px; font-weight: 700; }
     Text {
         text: root.word; font-family: root.family; font-weight: 700; color: Theme.accent;
-        font-size: max(1px, min(root.size, root.width * 0.94 / max(1, measure.preferred-width / 64px)));
+        opacity: root.fade;
+        font-size: max(1px, round(min(root.size, root.width * 0.94 / max(1, measure.preferred-width / 64px)) / 1px) * 1px);
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2 * (1 - root.lift);
+        y: (parent.height - self.height) / 2 * (1 - root.lift) - root.lift * 28px;
     }
 }
 
@@ -1089,9 +1090,12 @@ export component AppWindow inherits Window {
     in property <int> travel-ms: 210;
     private property <float> phase: clamp((animation-tick() - entered) / (max(1, travel-ms) * 1ms), 0, 1);
     private property <float> flight: phase * phase * (3 - 2 * phase);
+    out property <bool> reader-flying: root.live && root.reader && root.phase < 1;
     in property <bool> beat;
     private property <duration> entered: -1s;
     changed beat => { entered = animation-tick(); }
+    changed live => { if !self.live { entered = -1s; } }
+    changed reader => { if !self.reader { entered = -1s; } }
     in property <string> caption;
     in property <float> level;
     in property <[int]> levels;
@@ -1803,7 +1807,7 @@ export component AppWindow inherits Window {
                         text: "✧⠒⠉⠁"; color: Theme.accent; opacity: sin(t * 180deg);
                     }
                     for i in 68: Rectangle {
-                        visible: root.caption == "" || self.y < 52px || self.y > stage.height - stage.shore;
+                        visible: (root.phase < 1 ? root.previous-caption : root.caption) == "" || self.y < 52px || self.y > stage.height - stage.shore;
                         x: mod(i * 137 + i * i * 23, 997) / 997 * parent.width;
                         y: mod(i * 341 + i * i * 19, 991) / 991 * parent.height;
                         width: mod(i, 7) == 0 ? 3px : 1.5px; height: self.width;
@@ -1894,18 +1898,19 @@ export component AppWindow inherits Window {
                     }
                     if root.reader: Rectangle {
                         height: min(stage.height * 0.42, 224px);
-                        clip: true;
                         private property <length> size: min(self.height * 0.61, root.narrow ? 62px : 98px);
                         if root.caption == "" && root.word == "": Text {
                             text: "Listening…"; color: Theme.accent; horizontal-alignment: center; vertical-alignment: center;
                         }
                         FlyingWord {
                             x: 0; width: parent.width * (1 - root.flight); height: parent.height;
-                            word: root.departing; family: root.face(root.departing); size: parent.size * (1 - root.flight); lift: root.flight;
+                            word: root.departing; family: root.face(root.departing); size: parent.size * (1 - root.flight);
+                            lift: root.flight; fade: 1 - root.flight * root.flight;
                         }
                         FlyingWord {
                             width: parent.width * root.flight; x: parent.width - self.width; height: parent.height;
                             word: root.word; family: root.face(root.word); size: parent.size * root.flight;
+                            fade: clamp(root.flight * 2.4, 0, 1);
                         }
                     }
                 }

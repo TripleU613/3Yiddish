@@ -71,6 +71,9 @@ impl Reader {
     }
 
     pub fn advance(&mut self, now: Instant) -> Option<(&str, &str)> {
+        if self.due.is_some_and(|due| now < due) {
+            return None;
+        }
         if self.holds.is_empty() {
             if self.settle.is_some_and(|due| now >= due) {
                 self.settle = None;
@@ -78,9 +81,6 @@ impl Reader {
                 self.travel_ms = 285;
                 return Some((self.text.trim_end(), ""));
             }
-            return None;
-        }
-        if self.due.is_some_and(|due| now < due) {
             return None;
         }
         let rest = self.text[self.cursor..].trim_start();
@@ -105,7 +105,7 @@ impl Reader {
             Some(hold) => hold.min(estimated),
             None => estimated,
         };
-        self.travel_ms = travel.min(ms / 2) as i32;
+        self.travel_ms = travel.min((ms * 2 / 3).min(ms.saturating_sub(40))).max(100) as i32;
         self.settle =
             Some(now + Duration::from_millis(1150 + self.travel_ms as u64 + extra + pause));
         self.due = Some(now + Duration::from_millis(ms));
@@ -222,5 +222,18 @@ mod tests {
         );
         assert!(r.advance(now + Duration::from_secs(7)).is_none());
         assert_eq!(words, ["איין", "צוויי", "דריי", "פיר"]);
+    }
+
+    #[test]
+    fn revise_never_interrupts_active_flight_before_due() {
+        let mut r = Reader::default();
+        let now = Instant::now();
+        r.revise("שלום עליכם".into(), &serde_json::Value::Null);
+        assert_eq!(r.advance(now), Some(("", "שלום")));
+        // A rolling revision trims the trailing word mid-flight; settle must wait for `due`.
+        r.revise("שלום".into(), &serde_json::Value::Null);
+        assert!(r.advance(now + Duration::from_millis(100)).is_none());
+        assert!(r.advance(now + Duration::from_millis(469)).is_none());
+        assert_eq!(r.advance(now + Duration::from_millis(470)), Some(("שלום", "")));
     }
 }

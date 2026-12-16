@@ -3654,6 +3654,7 @@ pub fn run() -> Result<()> {
             }
             if u.get_live()
                 && u.get_reader()
+                && !u.get_reader_flying()
                 && let Some((history, word)) = s.reader.advance(std::time::Instant::now())
             {
                 u.set_departing(u.get_word());
