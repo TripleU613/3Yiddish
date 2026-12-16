@@ -26,7 +26,7 @@ export default defineConfig({
     ...Object.fromEntries(
       ['three', 'word'].map((name) => {
         const svg = readFileSync(
-          new URL('../apps/ui/icons/' + name + '.svg', import.meta.url),
+          new URL('./src/' + name + '.svg', import.meta.url),
           'utf8',
         )
         return [

@@ -43,16 +43,46 @@ test('only pinned stable native packages, newest per device', () => {
     packages([{ ...release, assets: [{ ...asset, name: asset.name + ';x' }] }]),
     [],
   )
+  assert.deepEqual(
+    packages([
+      {
+        ...release,
+        assets: [
+          { ...asset, name: '3yiddish-app-windows-aarch64.msi' },
+          { ...asset, name: '3yiddish-app-macos-aarch64.pkg' },
+        ],
+      },
+    ]),
+    [],
+  )
   const win = installers(
     packages([
       {
         ...release,
-        assets: [{ ...asset, name: '3yiddish-app-windows-aarch64.msi' }],
+        assets: [
+          { ...asset, name: '3yiddish-app-windows-x86_64.zip' },
+          { ...asset, name: '3yiddish-app-windows-aarch64.zip' },
+        ],
       },
     ]),
   )
-  assert.match(win['install-app.ps1'], /windows-aarch64.msi' = @/)
+  assert.match(win['install-app.ps1'], /windows-x86_64\.zip' = @/)
+  assert.match(win['install-app.ps1'], /windows-aarch64\.zip' = @/)
   assert.equal(win['install-app.sh'], undefined)
+  const mac = installers(
+    packages([
+      {
+        ...release,
+        assets: [
+          { ...asset, name: '3yiddish-app-macos-aarch64.zip' },
+          { ...asset, name: '3yiddish-app-macos-x86_64.zip' },
+        ],
+      },
+    ]),
+  )
+  assert.match(mac['install-app.sh'], /macos-aarch64\.zip\) tag=v1\.10\.0;/)
+  assert.match(mac['install-app.sh'], /macos-x86_64\.zip\) tag=v1\.10\.0;/)
+  assert.equal(mac['install-app.ps1'], undefined)
 })
 test(
   'piped installer verifies before replacing Linux app',
@@ -90,6 +120,73 @@ test(
         )
         assert.equal(
           readFileSync(join(dir, '.local/bin/3yiddish-app'), 'utf8'),
+          'good',
+        )
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+)
+
+test(
+  'piped installer verifies, extracts and clears quarantine for macOS zip',
+  { skip: process.platform === 'win32' },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), '3y-mac-install-'))
+    try {
+      const macRelease = {
+        ...release,
+        assets: [{ ...asset, name: '3yiddish-app-macos-aarch64.zip' }],
+      }
+      const script = installers(packages([macRelease]))['install-app.sh']
+      const env = {
+        ...process.env,
+        HOME: dir,
+        PATH: dir + ':' + process.env.PATH,
+      }
+      writeFileSync(
+        join(dir, 'uname'),
+        '#!/bin/sh\ncase "$1" in -s) echo Darwin;; *) echo arm64;; esac\n',
+        { mode: 0o700 },
+      )
+      writeFileSync(
+        join(dir, 'curl'),
+        '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nprintf %s "$PAYLOAD" > "$2"\n',
+        { mode: 0o700 },
+      )
+      writeFileSync(
+        join(dir, 'ditto'),
+        '#!/bin/sh\nmkdir -p "$4/3Yiddish.app/Contents"\ncp "$3" "$4/3Yiddish.app/Contents/marker"\n',
+        { mode: 0o700 },
+      )
+      writeFileSync(
+        join(dir, 'xattr'),
+        '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/xattr.log"\n',
+        { mode: 0o700 },
+      )
+      execFileSync('sh', [], {
+        input: script,
+        env: { ...env, PAYLOAD: 'good' },
+      })
+      assert.equal(
+        readFileSync(join(dir, 'Applications/3Yiddish.app/Contents/marker'), 'utf8'),
+        'good',
+      )
+      assert.match(
+        readFileSync(join(dir, 'xattr.log'), 'utf8'),
+        /-dr com\.apple\.quarantine .*Applications\/3Yiddish\.app/,
+      )
+      for (const payload of ['evil', 'short']) {
+        assert.notEqual(
+          spawnSync('sh', [], {
+            input: script,
+            env: { ...env, PAYLOAD: payload },
+          }).status,
+          0,
+        )
+        assert.equal(
+          readFileSync(join(dir, 'Applications/3Yiddish.app/Contents/marker'), 'utf8'),
           'good',
         )
       }

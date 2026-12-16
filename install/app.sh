@@ -6,7 +6,7 @@ install_3yiddish_app() (
   [ -z "${TERMUX_VERSION:-}" ] || fail 'Use the Android APK on this device.'
   case "$(uname -s)" in
     Linux) os=linux; ext=AppImage ;;
-    Darwin) os=macos; ext=pkg ;;
+    Darwin) os=macos; ext=zip ;;
     *) fail 'This installer supports Linux and macOS.' ;;
   esac
   case "$(uname -m)" in
@@ -25,7 +25,10 @@ install_3yiddish_app() (
     target="$dir/3yiddish-app"
     [ ! -L "$target" ] && [ ! -d "$target" ] || fail "Refusing to replace $target."
   else
-    dir=${TMPDIR:-/tmp}
+    dir="$HOME/Applications"
+    mkdir -p "$dir"
+    target="$dir/3Yiddish.app"
+    [ ! -L "$target" ] || fail "Refusing to replace symlink $target."
   fi
   work=$(mktemp -d "$dir/.3yiddish.XXXXXXXX")
   trap 'rm -rf "$work"' EXIT
@@ -46,8 +49,22 @@ install_3yiddish_app() (
     mv -f "$file" "$target"
     printf 'Installed. Start with %s\n' "$target"
   else
-    /usr/sbin/spctl -a -t install "$file"
-    /usr/bin/open -W "$file"
+    extract="$work/extract"
+    mkdir -p "$extract"
+    ditto -x -k "$file" "$extract"
+    [ -d "$extract/3Yiddish.app" ] || fail 'Downloaded archive does not contain 3Yiddish.app.'
+    backup="$work/3Yiddish.old.app"
+    if [ -e "$target" ]; then
+      mv "$target" "$backup"
+    fi
+    if ! mv "$extract/3Yiddish.app" "$target"; then
+      if [ -e "$backup" ] && [ ! -e "$target" ]; then
+        mv "$backup" "$target" || true
+      fi
+      fail "Could not install $target."
+    fi
+    xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
+    printf 'Installed. Open %s\n' "$target"
   fi
 )
 install_3yiddish_app

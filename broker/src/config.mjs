@@ -220,9 +220,9 @@ export const ALLOWED_SECRETS = {
   model_sign_secret: { envKey: "MODEL_SIGN_SECRET", minLen: 16, desc: "Optional HMAC secret for signed /models/v4/file URLs." },
 };
 
-const ASSET_RE = /^3yiddish-app-(linux|windows|macos)-(x86_64|aarch64)\.(AppImage|msi|pkg)$/;
+const ASSET_RE = /^3yiddish-app-(linux|windows|macos)-(x86_64|aarch64)\.(AppImage|zip)$/;
 const ANDROID_ASSET_RE = /^3yiddish-app-android(?:-(arm64-v8a|x86_64))?\.apk$/;
-const EXT_FOR_OS = { linux: "AppImage", windows: "msi", macos: "pkg" };
+const EXT_FOR_OS = { linux: "AppImage", windows: "zip", macos: "zip" };
 
 export function parseValidatedReleases(raw) {
   let list;

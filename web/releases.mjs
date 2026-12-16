@@ -20,14 +20,14 @@ export function packages(releases) {
       const android =
         /^3yiddish-app-android(?:-(arm64-v8a|x86_64))?\.apk$/.exec(name)
       const match =
-        /^3yiddish-app-(linux|windows|macos)-(x86_64|aarch64)\.(AppImage|msi|pkg)$/.exec(
+        /^3yiddish-app-(linux|windows|macos)-(x86_64|aarch64)\.(AppImage|zip)$/.exec(
           name,
         )
       const [, os, arch, ext] = match ?? []
       if (
         !android &&
         (!match ||
-          { linux: 'AppImage', windows: 'msi', macos: 'pkg' }[os] !== ext)
+          { linux: 'AppImage', windows: 'zip', macos: 'zip' }[os] !== ext)
       )
         continue
       const old = files.get(name)

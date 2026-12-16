@@ -43,15 +43,16 @@ fallback. Rebuild for each release. Keep the CLI release as GitHub's latest.
 These are future endpoints, unavailable in the private preview.
 
 ```sh
-curl -fsSL https://yiddish.tripleu.org/install-app.sh | sh
+curl -fsSL https://3yiddish.tripleu.org/install-app.sh | sh
 ```
 
 ```powershell
-irm https://yiddish.tripleu.org/install-app.ps1 | iex
+irm https://3yiddish.tripleu.org/install-app.ps1 | iex
 ```
 
-Linux installs to `~/.local/bin/3yiddish-app`. macOS opens the assessed PKG.
-Windows checks the MSI signature and opens the system installer. Android uses
-a direct APK link. Only publish approved signed packages. A digest alone does
-not establish who produced a file. The CLI scripts in `install/install.*`
-remain independent of this build.
+Linux installs to `~/.local/bin/3yiddish-app`. macOS extracts the portable zip
+into `~/Applications/3Yiddish.app` and clears quarantine. Windows extracts the
+portable zip to `%LOCALAPPDATA%\Programs\3Yiddish` and creates a Start Menu
+shortcut. Android uses a direct APK link. Each installer verifies exact byte
+size and SHA-256 before replacing an existing install. The CLI scripts in
+`install/install.*` remain independent of this build.

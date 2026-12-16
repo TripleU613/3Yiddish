@@ -69,7 +69,11 @@ const osNames: Record<string, string> = {
   linux: 'Linux',
   android: 'Android',
 }
-const selected = ref(files.value[0]?.os ?? 'linux')
+const osOrder = ['windows', 'macos', 'linux', 'android']
+function availableOses(list: AppRelease[]) {
+  return osOrder.filter((os) => list.some((f) => f.os === os))
+}
+const selected = ref(availableOses(files.value)[0] ?? 'linux')
 const cli = ref(false)
 const copied = ref('')
 onMounted(async () => {
@@ -105,7 +109,7 @@ onMounted(async () => {
       )
       if (valid.length > 0) {
         files.value = valid
-        selected.value = valid[0].os
+        selected.value = availableOses(valid)[0] ?? valid[0].os
       }
     }
   } catch {
@@ -313,7 +317,7 @@ function command(windows: boolean) {
           <template v-if="!cli">
             <div class="platforms">
               <button
-                v-for="os in [...new Set(files.map((f) => f.os))]"
+                v-for="os in availableOses(files)"
                 :key="os"
                 :aria-pressed="selected === os"
                 @click="selected = os"
