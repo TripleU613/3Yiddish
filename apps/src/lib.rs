@@ -441,7 +441,7 @@ fn review_archive(u: &AppWindow, archive: &client::Archive) {
         u,
         "Submit for review",
         &format!(
-            "{} · {:.2} MiB\nSend to 3Yiddish for review. Rewards depend on approval.",
+            "{} · {:.2} MiB\nSend for review. Rewards after review.",
             archive.name(),
             archive.bytes() as f64 / 1048576.
         ),
@@ -2633,7 +2633,7 @@ impl State {
             "Contribute" => panel(
                 u,
                 c,
-                "",
+                "Needed: everyday heimish Yiddish speech with correct transcripts. Rewards after review.",
                 "",
                 &[
                     "Correct a clip",

@@ -534,7 +534,7 @@ impl Hub {
             Earn => {
                 let mut p = Panel::new(
                     "Earn credits",
-                    "Correct a 30-second transcript, send a ZIP, or share a public media link for review. Rewards depend on review.",
+                    "Needed: everyday heimish Yiddish speech with correct transcripts. Rewards after review.",
                 );
                 p.add("Correct a clip", Clip);
                 p.add("Upload a ZIP", Archive);
@@ -634,7 +634,7 @@ impl Hub {
             Archive => {
                 self.panel = Some(Panel::form(
                     "Upload a ZIP",
-                    "Paste the path to a ZIP up to 250 MiB.",
+                    "Paste the path to a ZIP up to 250 MiB. Each audio file with a matching .txt.",
                     String::new(),
                     "Review archive",
                     Note,
