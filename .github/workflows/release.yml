@@ -191,6 +191,33 @@ jobs:
               # compiler's own library; ask the linker to bring that library in.
               export RUSTFLAGS="-C link-arg=-fapple-link-rtlib"
             fi
+            if [[ "${{ matrix.target }}" == aarch64-pc-windows-msvc ]]; then
+              # ggml's ARM64 backend rejects MSVC cl.exe and requires Clang (clang-cl).
+              # Using Ninja makes cmake-rs skip its hardcoded VS -Thost=x64 generator while
+              # keeping CC/CXX unset so ring and cc-rs stay on MSVC cl.exe and pass VS ARM64
+              # INCLUDE/LIB/PATH into CMake.
+              clang_cl=$(command -v clang-cl || echo '/c/Program Files/LLVM/bin/clang-cl.exe')
+              ninja=$(command -v ninja || ls -1 '/c/Program Files/Microsoft Visual Studio/'*/*/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe 2>/dev/null | head -n 1 || true)
+              test -n "$clang_cl" -a -x "$clang_cl" || { echo "clang-cl not found" >&2; exit 1; }
+              test -n "$ninja" -a -x "$ninja" || { echo "ninja not found" >&2; exit 1; }
+              export PATH="$(dirname "$(cygpath -u "$ninja")"):$PATH"
+              clang_cl=$(cygpath -m "$clang_cl")
+              ninja=$(cygpath -m "$ninja")
+              "$clang_cl" --version
+              echo "ninja: $ninja"
+              export CMAKE_GENERATOR=Ninja
+              export CMAKE_MAKE_PROGRAM="$ninja"
+              export CMAKE_C_COMPILER="$clang_cl"
+              export CMAKE_CXX_COMPILER="$clang_cl"
+              export CMAKE_ASM_COMPILER="$clang_cl"
+              export CMAKE_C_COMPILER_TARGET=aarch64-pc-windows-msvc
+              export CMAKE_CXX_COMPILER_TARGET=aarch64-pc-windows-msvc
+              export CMAKE_ASM_COMPILER_TARGET=aarch64-pc-windows-msvc
+              export CMAKE_SYSTEM_PROCESSOR=ARM64
+              export CMAKE_C_FLAGS="-nologo -MD -W0"
+              export CMAKE_CXX_FLAGS="/utf-8 -nologo -MD -W0"
+              export CMAKE_ASM_FLAGS="-nologo -MD -W0"
+            fi
             if [[ "${{ matrix.vulkan }}" == true ]]; then features="$features,vulkan"; fi
             cargo build --release --locked --bin 3yiddish ${features:+--features "$features"}
           fi
