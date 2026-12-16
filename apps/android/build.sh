@@ -85,7 +85,7 @@ zip -q base.apk classes.dex
 package_apk() {
     local dest="$1"
     shift
-    local staged="$work/stage.apk" aligned="$work/aligned.apk"
+    local staged="$work/stage.apk" aligned="$work/stage-aligned.apk"
     rm -f "$staged" "$aligned"
     cp base.apk "$staged"
     local abi
