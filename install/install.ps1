@@ -79,7 +79,22 @@ if (-not $ok) {
   Remove-Item $tmp -ErrorAction SilentlyContinue
   throw "$why; nothing was installed."
 }
-Move-Item -Force $tmp $exe
+# Antivirus can briefly lock the freshly downloaded executable right after verification.
+$moved = $false
+$moveErr = ''
+for ($i = 1; $i -le 10; $i++) {
+  try {
+    Move-Item -Force -ErrorAction Stop $tmp $exe
+    $moved = $true
+    break
+  } catch {
+    $moveErr = $_.Exception.Message
+    if ($i -lt 10) { Start-Sleep -Milliseconds 500 }
+  }
+}
+if (-not $moved) {
+  throw "Could not move the downloaded binary to $exe after 10 attempts (file may still be locked by another process or antivirus): $moveErr"
+}
 $path = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (($path -split ';') -notcontains $dir) {
   [Environment]::SetEnvironmentVariable('Path', "$path;$dir", 'User')
