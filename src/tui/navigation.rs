@@ -60,7 +60,11 @@ fn tooltip(frame: &mut Frame, state: &Screen, hits: &[Hit]) {
             } else {
                 ""
             };
-            account = format!("{}{} · Service and modes", state.hub.route(audio), privacy);
+            account = format!(
+                "{}{} · Service and modes",
+                state.hub.route(audio, &state.input),
+                privacy
+            );
             &account
         }
         CancelTranscription if state.hub.batching() => "Stop after this file · Esc",

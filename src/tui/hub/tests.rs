@@ -79,15 +79,45 @@ fn route_tracks_payload_without_relabeling_a_draft() {
     let mut s = screen();
     s.hub.account = Some(("example".into(), Some(1)));
     choose(&mut s, Speech);
-    assert_eq!(s.hub.operation(true), client::Operation::SpeechEnglish);
-    assert_eq!(s.hub.operation(false), client::Operation::TextEnglish);
+    assert_eq!(s.hub.operation(true, ""), client::Operation::SpeechEnglish);
+    assert_eq!(s.hub.operation(false, ""), client::Operation::TextEnglish);
     choose(&mut s, Yiddish);
-    assert_eq!(s.hub.operation(false), client::Operation::TextYiddish);
-    assert_eq!(s.hub.operation(true), client::Operation::Transcribe);
+    assert_eq!(s.hub.operation(false, ""), client::Operation::TextYiddish);
+    assert_eq!(s.hub.operation(true, ""), client::Operation::Transcribe);
     choose(&mut s, Private);
     s.attachment = Some("note.wav".into());
     choose(&mut s, Local);
     assert!(s.hub.hosted && s.hub.is_private());
+}
+
+#[test]
+fn hub_operation_auto_detects_draft_direction() {
+    let mut s = screen();
+    s.hub.hosted = true;
+    assert_eq!(
+        s.hub.operation(false, "I need the עירוב times tonight"),
+        client::Operation::TextYiddish
+    );
+    assert_eq!(
+        s.hub.operation(false, "מיר גייען צום meeting היינט"),
+        client::Operation::TextEnglish
+    );
+    assert_eq!(
+        s.hub.operation(false, "hello"),
+        client::Operation::TextYiddish
+    );
+    assert_eq!(
+        s.hub.operation(false, "שלום"),
+        client::Operation::TextEnglish
+    );
+    assert_eq!(s.hub.operation(false, ""), client::Operation::TextEnglish);
+    assert_eq!(s.hub.route(false, "hello"), "Hosted · English to Yiddish");
+    assert_eq!(s.hub.route(false, "שלום"), "Hosted · Yiddish to English");
+    s.hub.to_yiddish = true;
+    assert_eq!(
+        s.hub.operation(false, "שלום"),
+        client::Operation::TextYiddish
+    );
 }
 
 #[tokio::test]

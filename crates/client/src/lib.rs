@@ -36,8 +36,9 @@ impl Operation {
         Self::resolve_for(mode, audio, "")
     }
 
-    /// Auto-detect Yiddish vs English text direction in the default mode:
-    /// text with Hebrew letters translates to English; otherwise to Yiddish.
+    /// Auto-detect Yiddish vs English text direction in the default mode by
+    /// majority of Hebrew-script vs Latin letters (ignoring digits, punctuation,
+    /// and combining marks); empty text or a tie defaults to `TextEnglish`.
     pub fn resolve_for(mode: &str, audio: bool, text: &str) -> Self {
         match (mode, audio) {
             ("Chat", _) => Self::Chat,
@@ -46,10 +47,21 @@ impl Operation {
             ("English to Yiddish", false) => Self::TextYiddish,
             ("Yiddish to English", false) => Self::TextEnglish,
             (_, false) => {
-                if has_hebrew(text) || text.trim().is_empty() {
-                    Self::TextEnglish
-                } else {
+                let (hebrew, latin) = text.chars().fold((0usize, 0usize), |(h, l), c| {
+                    if !c.is_alphabetic() {
+                        (h, l)
+                    } else if matches!(c, '\u{0590}'..='\u{05ff}' | '\u{fb1d}'..='\u{fb4f}') {
+                        (h + 1, l)
+                    } else if matches!(c, '\u{0041}'..='\u{024f}' | '\u{1e00}'..='\u{1eff}') {
+                        (h, l + 1)
+                    } else {
+                        (h, l)
+                    }
+                });
+                if latin > hebrew {
                     Self::TextYiddish
+                } else {
+                    Self::TextEnglish
                 }
             }
         }
@@ -714,20 +726,20 @@ pub fn format_submissions(items: &[Submission]) -> String {
                 s.source_url.as_deref().unwrap_or(&s.submission_id)
             };
             let kind = if s.kind == "link" { "link" } else { "zip" };
-            let mut line = format!(
-                "{} · [{}] {} · {}",
-                s.submission_id,
-                kind,
-                s.status,
-                label
-            );
+            let mut line = format!("{} · [{}] {} · {}", s.submission_id, kind, s.status, label);
             if s.credits_awarded > 0 {
-                line.push_str(&format!(" (+{} cr)", ledger::format_credits(s.credits_awarded)));
+                line.push_str(&format!(
+                    " (+{} cr)",
+                    ledger::format_credits(s.credits_awarded)
+                ));
             }
             if let Some(note) = s.admin_note.as_deref().filter(|n| !n.trim().is_empty()) {
                 line.push_str(&format!("\n  Reviewer: {}", note.trim()));
             }
-            if s.dispute_note.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+            if s.dispute_note
+                .as_deref()
+                .is_some_and(|n| !n.trim().is_empty())
+            {
                 line.push_str("\n  Dispute submitted");
             }
             line
@@ -1011,8 +1023,7 @@ impl Hosted {
                 .timeout(Duration::from_secs(15)),
         )
         .await?;
-        serde_json::from_value(v["submissions"].clone())
-            .context("Could not read submissions list.")
+        serde_json::from_value(v["submissions"].clone()).context("Could not read submissions list.")
     }
     /// Submit a single appeal note on a rejected submission.
     pub async fn dispute_submission(&self, submission_id: &str, note: &str) -> Result<String> {
@@ -1832,4 +1843,41 @@ fn incremental_audio_requires_a_final_result_and_accepts_legacy_json() {
             assert_eq!(send().await.unwrap()["text"], "legacy");
         });
     server.join().unwrap();
+}
+
+#[test]
+fn resolve_for_uses_majority_script_letters() {
+    use Operation::*;
+    for (text, want) in [
+        ("I need the עירוב times tonight", TextYiddish),
+        ("מיר גייען צום meeting היינט", TextEnglish),
+        ("שלום", TextEnglish),
+        ("hello", TextYiddish),
+        ("", TextEnglish),
+        ("   ", TextEnglish),
+        ("12345!!!", TextEnglish),
+        ("שלום test", TextEnglish),
+        ("שָׁלוֹם test", TextEnglish),
+        ("אָבֿ hello", TextYiddish),
+        ("שלום 1234567890", TextEnglish),
+        ("hello 1234567890", TextYiddish),
+    ] {
+        assert_eq!(
+            Operation::resolve_for("Transcribe", false, text),
+            want,
+            "text={text:?}"
+        );
+    }
+    assert_eq!(
+        Operation::resolve_for("English to Yiddish", false, "שלום"),
+        TextYiddish
+    );
+    assert_eq!(
+        Operation::resolve_for("Yiddish to English", false, "hello"),
+        TextEnglish
+    );
+    assert_eq!(
+        Operation::resolve_for("Transcribe", true, "hello"),
+        Transcribe
+    );
 }

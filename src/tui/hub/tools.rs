@@ -100,9 +100,13 @@ pub(in crate::tui) fn translate_local(s: &mut Screen) {
     let Some(api) = s.hub.local_api.clone() else {
         return;
     };
-    let dir = if s.hub.to_yiddish { "en-yi" } else { "yi-en" };
-    let source = Source::Text(s.input.trim().to_owned());
     let text = s.input.trim().to_owned();
+    let dir = if s.hub.operation(false, &text) == client::Operation::TextYiddish {
+        "en-yi"
+    } else {
+        "yi-en"
+    };
+    let source = Source::Text(text.clone());
     let (tx, reply) = oneshot::channel();
     let task = tokio::spawn(async move {
         let result = client::local(&api, None, &text, dir)

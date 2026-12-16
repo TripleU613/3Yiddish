@@ -67,7 +67,7 @@ pub(super) fn handle(s: &mut Screen, action: Action) -> Result<()> {
         ReviewFiles => {
             let input = s.hub.panel.as_ref().context("Choose recordings")?.value();
             let batch = Batch::prepare(&input)?;
-            let mode = s.hub.operation(true).label();
+            let mode = s.hub.operation(true, "").label();
             let service = if s.hub.hosted {
                 "Hosted · Each file uses credits"
             } else {

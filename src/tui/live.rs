@@ -28,6 +28,7 @@ const KEEP_READY_FRESH: usize = RATE * 8; // retain freshest 8.0 s when skipping
 
 const FRAME_PEAK: f32 = 0.025;
 const FRAME_RMS: f32 = 0.008;
+const MAX_NOISE_RMS: f32 = 0.02;
 const ONSET_STREAK: u8 = 4; // 80 ms sustained speech to open an utterance
 const RESUME_STREAK: u8 = 2; // 40 ms speech to cancel an active pause (blocks single-frame clicks)
 
@@ -181,8 +182,8 @@ impl LiveSession {
             let rms = stats.1;
             if rms >= 1e-6 {
                 let alpha = if rms < self.noise_rms { 0.08 } else { 0.02 };
-                self.noise_rms =
-                    (self.noise_rms * (1.0 - alpha) + rms * alpha).clamp(FRAME_RMS * 0.5, 0.06);
+                self.noise_rms = (self.noise_rms * (1.0 - alpha) + rms * alpha)
+                    .clamp(FRAME_RMS * 0.5, MAX_NOISE_RMS);
             }
             let cap = PRE_ROLL_SAMPLES + FRAME * usize::from(ONSET_STREAK);
             for &sample in frame {
@@ -263,8 +264,10 @@ impl LiveSession {
                 self.enqueue_final(utt_id, prefix);
             }
             self.active_samples = overlap_tail
-                .chunks_exact(FRAME)
-                .filter(|f| self.is_speech(frame_stats(f)))
+                .as_chunks::<FRAME>()
+                .0
+                .iter()
+                .filter(|f| self.is_speech(frame_stats(f.as_slice())))
                 .count()
                 * FRAME;
             self.utterance = overlap_tail;
@@ -698,5 +701,63 @@ mod tests {
         let (chunk, kind) = live.take_next_chunk().expect("final flushed despite click");
         assert_eq!(kind, LiveChunkKind::Final { utt_id: 1 });
         assert!(chunk.len() < RATE * 14 / 10, "len={}", chunk.len());
+    }
+
+    #[test]
+    fn noise_floor_cap_keeps_normal_speech_audible() {
+        // Zero-mean periodic voice-like pulse frame (crest factor ~3) scaled to target_rms.
+        let speech_at_rms = |samples: usize, target_rms: f32| -> Vec<f32> {
+            let mut out = Vec::with_capacity(samples);
+            for f in 0..(samples / FRAME) {
+                let mut frame = [0.0f32; FRAME];
+                for (i, slot) in frame.iter_mut().enumerate() {
+                    let phase = ((f * FRAME + i) % 80) as f32 / 80.0;
+                    *slot = if phase < 0.05 {
+                        1.0
+                    } else if phase < 0.10 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                }
+                let (_, cur_rms) = frame_stats(&frame);
+                let scale = (target_rms / cur_rms) * (1.0 + 1e-4);
+                for s in &mut frame {
+                    *s *= scale;
+                }
+                out.extend_from_slice(&frame);
+            }
+            out
+        };
+
+        // 3 s of steady noise at RMS 0.02, then normal speech at RMS 0.05 -> must emit Final.
+        let mut live = LiveSession::new(1, false, None);
+        let noise_02: Vec<f32> = (0..RATE * 3)
+            .map(|i| (i as f32 * 0.1).sin() * (0.02 * std::f32::consts::SQRT_2))
+            .collect();
+        live.push_pcm(&noise_02);
+        assert!(live.take_next_chunk().is_none());
+        assert!(live.noise_rms <= MAX_NOISE_RMS);
+        let voice = speech_at_rms(RATE, 0.05);
+        live.push_pcm(&voice);
+        live.push_pcm(&noise_02[..PAUSE_SILENCE_SAMPLES + FRAME]);
+        let (_, kind) = live
+            .take_next_chunk()
+            .expect("final emitted after 0.02 RMS steady noise");
+        assert_eq!(kind, LiveChunkKind::Final { utt_id: 1 });
+
+        // Louder ambient noise (RMS 0.03 square wave, peak 0.03) clamps at MAX_NOISE_RMS (0.02).
+        let mut loud = LiveSession::new(2, false, None);
+        let noise_03: Vec<f32> = (0..RATE * 10)
+            .map(|i| if i % 2 == 0 { 0.03 } else { -0.03 })
+            .collect();
+        loud.push_pcm(&noise_03);
+        assert!((loud.noise_rms - MAX_NOISE_RMS).abs() < 1e-6);
+        loud.push_pcm(&voice);
+        loud.push_pcm(&noise_03[..PAUSE_SILENCE_SAMPLES + FRAME]);
+        let (_, kind) = loud
+            .take_next_chunk()
+            .expect("final emitted with clamped 0.02 noise floor");
+        assert_eq!(kind, LiveChunkKind::Final { utt_id: 1 });
     }
 }

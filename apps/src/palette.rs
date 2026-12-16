@@ -530,8 +530,10 @@ mod tests {
 
     #[test]
     fn session_search_keeps_drafts_on_their_own_side() {
-        let mut session = crate::Session::default();
-        session.draft = "Shared speech".into();
+        let mut session = crate::Session {
+            draft: "Shared speech".into(),
+            ..Default::default()
+        };
         session.switch();
         session.draft = "Shared chat".into();
         assert_eq!(session.search_sides("Lesson", ""), [true, false]);

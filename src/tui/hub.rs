@@ -157,7 +157,7 @@ impl Hub {
             ("sign-in", &["⊕"])
         }
     }
-    fn operation(&self, audio: bool) -> client::Operation {
+    fn operation(&self, audio: bool, text: &str) -> client::Operation {
         let mode = if self.speech {
             "Speech to English"
         } else if self.to_yiddish {
@@ -165,19 +165,18 @@ impl Hub {
         } else {
             "Transcribe"
         };
-        client::Operation::resolve(mode, audio)
+        client::Operation::resolve_for(mode, audio, text)
     }
-    pub fn route(&self, audio: bool) -> &'static str {
+    pub fn route(&self, audio: bool, text: &str) -> &'static str {
         if !self.hosted {
             "Local"
-        } else if audio && self.speech {
-            "Hosted · Speech to English"
-        } else if !audio && self.to_yiddish {
-            "Hosted · English to Yiddish"
-        } else if !audio {
-            "Hosted · Yiddish to English"
         } else {
-            "Hosted"
+            match self.operation(audio, text) {
+                client::Operation::SpeechEnglish => "Hosted · Speech to English",
+                client::Operation::TextYiddish => "Hosted · English to Yiddish",
+                client::Operation::TextEnglish => "Hosted · Yiddish to English",
+                _ => "Hosted",
+            }
         }
     }
     pub fn init(&mut self, local: Option<oneshot::Sender<()>>, hosted: bool) {
@@ -972,7 +971,11 @@ pub(super) fn submit(s: &mut Screen, retry: Option<usize>) {
     launch_submission(s, source, private);
 }
 fn launch_submission(s: &mut Screen, source: Source, private_note: bool) {
-    let op = s.hub.operation(!matches!(source, Source::Text(_)));
+    let (audio, text) = match &source {
+        Source::Text(text) => (false, text.as_str()),
+        Source::Audio(_) | Source::Retry(_) => (true, ""),
+    };
+    let op = s.hub.operation(audio, text);
     let (speech, yi) = (
         op == client::Operation::SpeechEnglish,
         op == client::Operation::TextYiddish,
@@ -1264,11 +1267,12 @@ pub(super) fn header(f: &mut Frame, s: &Screen, hits: &mut Vec<Hit>, area: Rect,
     if (!audio || s.hub.speech) && right.saturating_sub(left) >= 4 {
         right -= 3;
         let badge = Rect::new(right, area.y + area.height / 2, 3, 1);
-        let target = if !audio && s.hub.to_yiddish {
-            "→YI"
-        } else {
-            "→EN"
-        };
+        let target =
+            if !audio && s.hub.operation(false, s.input.trim()) == client::Operation::TextYiddish {
+                "→YI"
+            } else {
+                "→EN"
+            };
         f.render_widget(
             Paragraph::new(target).style(Style::default().fg(THEME_ACCENT)),
             badge,

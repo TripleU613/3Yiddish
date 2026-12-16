@@ -53,10 +53,10 @@ impl Automatic {
                 .create(true)
                 .truncate(false)
                 .open(path)?;
-        } else if let Err(e) = fs::remove_file(path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e.into());
-            }
+        } else if let Err(e) = fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
         }
         self.enabled = enabled;
         self.running = None;
