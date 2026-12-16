@@ -2750,17 +2750,29 @@ export component AppWindow inherits Window {
                         text: root.upload-status != "" ? root.upload-status : root.panel == "Review clip" ? "Submitting correction…" : root.download-percent >= 0 ? "Downloading · " + root.download-percent + "%" : root.panel == "App updates" ? "Checking for updates…" : root.activity != "" ? root.activity + "…" : "Working…";
                         color: Theme.accent; wrap: word-wrap; horizontal-alignment: left;
                     }
-                    if root.actions.length > 0 || root.model-rows.length > 0: action-list := ScrollView {
+                    if root.actions.length > 0 || root.model-rows.length > 0: list-slot := Rectangle {
                         private property <int> model-count: root.model-rows.length;
-                        private property <int> total-count: self.model-count + root.actions.length;
                         private property <length> max-list-height: root.panel == "JTech Forums" ? 470px : self.model-count > 0 ? min(580px, keys.height - 140px) : 412px;
                         private property <length> desired-height: self.model-count * 58px + (self.model-count > 0 && root.actions.length > 0 ? 15px : 0px) + root.actions.length * (root.panel == "Chat settings" || root.panel == "Mode" || root.panel == "Contribute" || root.panel == "Live Reader" || root.panel == "Live Captions" ? 64px : 52px);
+                        private property <length> outer-gutter: dialog-box.compact-review ? 6px : 16px;
                         min-height: root.panel == "Phone link" ? 46px : root.panel == "Review closed" ? 102px : 0px;
                         preferred-height: min(self.max-list-height, self.desired-height);
-                        content-width: self.visible-width;
-                        VerticalLayout {
-                            spacing: 6px;
-                            padding-right: action-list.desired-height > action-list.max-list-height ? 10px : 0px;
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        action-list := ScrollView {
+                            private property <int> model-count: list-slot.model-count;
+                            private property <int> total-count: self.model-count + root.actions.length;
+                            x: 0px;
+                            y: 0px;
+                            width: list-slot.width + list-slot.outer-gutter;
+                            height: list-slot.height;
+                            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                            content-width: max(0px, min(self.visible-width, list-slot.width));
+                            VerticalLayout {
+                                x: 0px;
+                                width: action-list.content-width;
+                                spacing: 6px;
+                                padding-right: dialog-box.compact-review && list-slot.desired-height > list-slot.max-list-height ? 10px : 0px;
                             for row[i] in root.model-rows: Chip {
                                 min-height: row.subtitle == "" ? 44px : 52px;
                                 border-radius: 14px;
@@ -2845,6 +2857,7 @@ export component AppWindow inherits Window {
                                 fill: self.current ? Theme.selected : self.danger ? Theme.red.transparentize(0.90) : self.caption != "" ? Theme.tile.transparentize(0.55) : self.primary ? Theme.accent : Theme.tile;
                                 tint: self.unavailable ? Theme.soft : self.danger ? Theme.red : (self.caption != "" || self.current) ? Theme.icon : self.primary ? Theme.page : Theme.accent;
                                 active: !self.unavailable && (self.cancel-update || !root.busy || item == "Cancel login" || item == "Stop after this file"); tap => { root.command(item); } }
+                            }
                         }
                     }
                 }
