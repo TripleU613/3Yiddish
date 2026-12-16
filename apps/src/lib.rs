@@ -1642,7 +1642,10 @@ impl State {
         let (tx, reply) = tokio::sync::oneshot::channel();
         let task = self.rt.spawn(async move {
             let result = async {
-                let samples = pcm.into_iter().map(|s| (s * 32768.) as i16).collect();
+                let samples = pcm
+                    .into_iter()
+                    .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
+                    .collect();
                 let bytes = audio::wav(16000, samples)?;
                 let response = if let Some((h, english)) = route {
                     h.live_chunk("live.wav", bytes, english, is_final, None)

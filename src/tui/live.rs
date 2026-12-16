@@ -12,8 +12,9 @@ const RATE: usize = 16_000;
 const FRAME: usize = 320; // 20 ms at 16 kHz
 const PRE_ROLL_SAMPLES: usize = RATE / 5; // 0.2 s before speech onset
 const PAUSE_SILENCE_SAMPLES: usize = RATE * 55 / 100; // 0.55 s pause ends an utterance
-const TRAILING_SILENCE_KEEP: usize = RATE * 15 / 100; // keep 0.15 s tail when committing
+const TRAILING_SILENCE_KEEP: usize = RATE / 10; // keep 0.10 s tail when committing (avoid silence hallucinations)
 const MIN_UTT_SAMPLES: usize = RATE / 2; // 0.5 s minimum speech chunk
+const MIN_ACTIVE_SPEECH_SAMPLES: usize = RATE / 5; // 0.2 s minimum active speech (ignore taps/breaths)
 const MIN_PREVIEW_SAMPLES: usize = RATE * 45 / 100; // first word pops up around 0.45 s speech
 const MIN_PREVIEW_STRIDE: usize = RATE * 35 / 100; // word-by-word refresh cadence (0.35 s)
 const MAX_PREVIEW_STRIDE: usize = RATE * 25 / 10; // slowest rolling refresh interval (2.5 s)
@@ -25,8 +26,10 @@ const FINAL_MATCH_TOLERANCE: usize = RATE * 15 / 100; // 0.15 s: preview already
 const MAX_READY_BACKLOG: usize = RATE * 15; // cap queued un-transcribed finals at 15.0 s
 const KEEP_READY_FRESH: usize = RATE * 8; // retain freshest 8.0 s when skipping stale backlog
 
-const FRAME_PEAK: f32 = 0.015;
-const FRAME_RMS: f32 = 0.004;
+const FRAME_PEAK: f32 = 0.025;
+const FRAME_RMS: f32 = 0.008;
+const ONSET_STREAK: u8 = 4; // 80 ms sustained speech to open an utterance
+const RESUME_STREAK: u8 = 2; // 40 ms speech to cancel an active pause (blocks single-frame clicks)
 
 /// Whether a live chunk is an in-progress rolling preview or a finalized utterance segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,8 +64,11 @@ pub(super) struct LiveSession {
     pre_roll: VecDeque<f32>,
     utterance: Vec<f32>,
     speech_streak: u8,
+    resume_streak: u8,
     speaking: bool,
+    active_samples: usize,
     silence_samples: usize,
+    noise_rms: f32,
     utt_id: u64,
     ready_finals: VecDeque<(u64, Vec<f32>)>,
     pub(super) in_flight: bool,
@@ -70,6 +76,7 @@ pub(super) struct LiveSession {
     // Rolling-preview state.
     last_preview_utt: u64,
     last_preview_samples: usize,
+    last_preview_active_samples: usize,
     preview_stride_samples: usize,
     committed: String,
     draft: String,
@@ -106,13 +113,17 @@ impl LiveSession {
             pre_roll: VecDeque::with_capacity(PRE_ROLL_SAMPLES + FRAME),
             utterance: Vec::new(),
             speech_streak: 0,
+            resume_streak: 0,
             speaking: false,
+            active_samples: 0,
             silence_samples: 0,
+            noise_rms: FRAME_RMS,
             utt_id: 1,
             ready_finals: VecDeque::new(),
             in_flight: false,
             last_preview_utt: 0,
             last_preview_samples: 0,
+            last_preview_active_samples: 0,
             preview_stride_samples: MIN_PREVIEW_STRIDE,
             committed: String::new(),
             draft: String::new(),
@@ -153,10 +164,27 @@ impl LiveSession {
         }
     }
 
+    fn is_speech(&self, (peak, rms): (f32, f32)) -> bool {
+        peak >= FRAME_PEAK.max(self.noise_rms * 4.5) && rms >= FRAME_RMS.max(self.noise_rms * 2.5)
+    }
+
+    fn trimmed_utterance_len(&self) -> usize {
+        let trim = self.silence_samples.saturating_sub(TRAILING_SILENCE_KEEP);
+        self.utterance.len().saturating_sub(trim)
+    }
+
     fn push_frame(&mut self, frame: &[f32]) {
-        let active = frame_has_speech(frame);
+        let stats = frame_stats(frame);
+        let active = self.is_speech(stats);
         if !self.speaking {
-            let cap = PRE_ROLL_SAMPLES + FRAME * 3;
+            // Adapt noise floor slowly on non-zero ambient frames (ignore synthetic zero padding).
+            let rms = stats.1;
+            if rms >= 1e-6 {
+                let alpha = if rms < self.noise_rms { 0.08 } else { 0.02 };
+                self.noise_rms =
+                    (self.noise_rms * (1.0 - alpha) + rms * alpha).clamp(FRAME_RMS * 0.5, 0.06);
+            }
+            let cap = PRE_ROLL_SAMPLES + FRAME * usize::from(ONSET_STREAK);
             for &sample in frame {
                 if self.pre_roll.len() >= cap {
                     self.pre_roll.pop_front();
@@ -165,9 +193,11 @@ impl LiveSession {
             }
             if active {
                 self.speech_streak = self.speech_streak.saturating_add(1);
-                if self.speech_streak >= 3 {
+                if self.speech_streak >= ONSET_STREAK {
                     self.speech_streak = 0;
+                    self.resume_streak = 0;
                     self.speaking = true;
+                    self.active_samples = FRAME * usize::from(ONSET_STREAK);
                     self.silence_samples = 0;
                     self.utterance.extend(self.pre_roll.drain(..));
                 }
@@ -179,15 +209,28 @@ impl LiveSession {
 
         self.utterance.extend_from_slice(frame);
         if active {
-            self.silence_samples = 0;
+            if self.silence_samples >= FRAME * 5 {
+                self.resume_streak = self.resume_streak.saturating_add(1);
+                if self.resume_streak >= RESUME_STREAK {
+                    self.active_samples += FRAME * usize::from(RESUME_STREAK);
+                    self.silence_samples = 0;
+                    self.resume_streak = 0;
+                } else {
+                    self.silence_samples += frame.len();
+                }
+            } else {
+                self.active_samples += frame.len();
+                self.silence_samples = 0;
+                self.resume_streak = 0;
+            }
         } else {
+            self.resume_streak = 0;
             self.silence_samples += frame.len();
         }
 
         if self.silence_samples >= PAUSE_SILENCE_SAMPLES {
-            let trim = self.silence_samples.saturating_sub(TRAILING_SILENCE_KEEP);
-            let keep_len = self.utterance.len().saturating_sub(trim);
-            if keep_len >= MIN_UTT_SAMPLES {
+            let keep_len = self.trimmed_utterance_len();
+            if keep_len >= MIN_UTT_SAMPLES && self.active_samples >= MIN_ACTIVE_SPEECH_SAMPLES {
                 let utt_id = self.utt_id;
                 let preview_covers_utterance = self.draft_utt == utt_id
                     && !self.draft.is_empty()
@@ -203,7 +246,9 @@ impl LiveSession {
             }
             self.utterance.clear();
             self.speaking = false;
+            self.active_samples = 0;
             self.silence_samples = 0;
+            self.resume_streak = 0;
             return;
         }
 
@@ -214,11 +259,17 @@ impl LiveSession {
             let prefix = self.utterance[..cut].to_vec();
             let utt_id = self.utt_id;
             self.utt_id = self.utt_id.saturating_add(1);
-            if prefix.len() >= MIN_UTT_SAMPLES {
+            if prefix.len() >= MIN_UTT_SAMPLES && self.active_samples >= MIN_ACTIVE_SPEECH_SAMPLES {
                 self.enqueue_final(utt_id, prefix);
             }
+            self.active_samples = overlap_tail
+                .chunks_exact(FRAME)
+                .filter(|f| self.is_speech(frame_stats(f)))
+                .count()
+                * FRAME;
             self.utterance = overlap_tail;
             self.silence_samples = 0;
+            self.resume_streak = 0;
         }
     }
 
@@ -257,21 +308,27 @@ impl LiveSession {
             self.in_flight = true;
             return Some((pcm, LiveChunkKind::Final { utt_id }));
         }
-        if self.speaking && self.utterance.len() >= MIN_PREVIEW_SAMPLES {
-            let samples = self.utterance.len();
-            let due = self.last_preview_utt != self.utt_id
-                || samples >= self.last_preview_samples + self.preview_stride_samples;
-            if due {
-                self.in_flight = true;
-                self.last_preview_utt = self.utt_id;
-                self.last_preview_samples = samples;
-                return Some((
-                    self.utterance.clone(),
-                    LiveChunkKind::Preview {
-                        utt_id: self.utt_id,
-                        samples,
-                    },
-                ));
+        if self.speaking && self.active_samples >= MIN_ACTIVE_SPEECH_SAMPLES {
+            let samples = self.trimmed_utterance_len();
+            if samples >= MIN_PREVIEW_SAMPLES {
+                let is_new = self.last_preview_utt != self.utt_id;
+                let has_new_speech = self.active_samples > self.last_preview_active_samples;
+                let due = is_new
+                    || (has_new_speech
+                        && samples >= self.last_preview_samples + self.preview_stride_samples);
+                if due {
+                    self.in_flight = true;
+                    self.last_preview_utt = self.utt_id;
+                    self.last_preview_samples = samples;
+                    self.last_preview_active_samples = self.active_samples;
+                    return Some((
+                        self.utterance[..samples].to_vec(),
+                        LiveChunkKind::Preview {
+                            utt_id: self.utt_id,
+                            samples,
+                        },
+                    ));
+                }
             }
         }
         None
@@ -386,18 +443,19 @@ fn append_words(target: &mut String, piece: &str) {
     target.push_str(trimmed);
 }
 
-fn frame_has_speech(frame: &[f32]) -> bool {
+fn frame_stats(frame: &[f32]) -> (f32, f32) {
     if frame.is_empty() {
-        return false;
+        return (0.0, 0.0);
     }
+    let mean = frame.iter().copied().sum::<f32>() / frame.len() as f32;
     let mut peak = 0.0f32;
     let mut energy = 0.0f32;
     for &sample in frame {
-        peak = peak.max(sample.abs());
-        energy += sample * sample;
+        let centered = sample - mean;
+        peak = peak.max(centered.abs());
+        energy += centered * centered;
     }
-    let rms = (energy / frame.len() as f32).sqrt();
-    peak >= FRAME_PEAK && rms >= FRAME_RMS
+    (peak, (energy / frame.len() as f32).sqrt())
 }
 
 /// Find the quietest point in the final `SPLIT_SEARCH_WINDOW` of `pcm` so forced splits avoid
@@ -591,5 +649,54 @@ mod tests {
             live.stop_notice()
                 .is_some_and(|msg| msg.contains("audio was skipped"))
         );
+    }
+
+    #[test]
+    fn short_tap_or_breath_does_not_emit_chunk() {
+        let mut live = LiveSession::new(1, false, None);
+        live.push_pcm(&silence(RATE));
+        // 100 ms burst (5 frames) passes onset streak (80 ms) but is below MIN_ACTIVE_SPEECH_SAMPLES (200 ms).
+        live.push_pcm(&speech(FRAME * 5));
+        live.push_pcm(&silence(PAUSE_SILENCE_SAMPLES + FRAME));
+        assert!(live.take_next_chunk().is_none());
+    }
+
+    #[test]
+    fn steady_room_noise_does_not_trigger_speech() {
+        let mut live = LiveSession::new(1, false, None);
+        // Steady ~0.007 RMS / 0.010 peak hum (and 0.010 DC bias) must stay silent.
+        let hum: Vec<f32> = (0..RATE * 2)
+            .map(|i| 0.010 + (i as f32 * 0.08).sin() * 0.010)
+            .collect();
+        live.push_pcm(&hum);
+        assert!(live.take_next_chunk().is_none());
+        // Real speech over the same noise still triggers.
+        live.push_pcm(&speech(RATE));
+        assert!(live.take_next_chunk().is_some());
+    }
+
+    #[test]
+    fn no_preview_fires_on_trailing_silence() {
+        let mut live = LiveSession::new(1, false, None);
+        live.push_pcm(&speech(RATE));
+        let (_, prev) = live.take_next_chunk().unwrap();
+        live.record_result(prev, "שלום", 1000, 150, false);
+        // 0.40 s of silence exceeds MIN_PREVIEW_STRIDE (0.35 s) without any new speech.
+        live.push_pcm(&silence(RATE * 40 / 100));
+        live.push_pcm(&speech(FRAME)); // single 20 ms click during pause also stays ignored
+        assert!(live.take_next_chunk().is_none());
+    }
+
+    #[test]
+    fn isolated_click_during_pause_does_not_reopen_utterance() {
+        let mut live = LiveSession::new(1, false, None);
+        live.push_pcm(&speech(RATE));
+        live.push_pcm(&silence(RATE * 40 / 100));
+        // Single 20 ms click/tap during pause must not reset pause detection.
+        live.push_pcm(&speech(FRAME));
+        live.push_pcm(&silence(RATE * 20 / 100));
+        let (chunk, kind) = live.take_next_chunk().expect("final flushed despite click");
+        assert_eq!(kind, LiveChunkKind::Final { utt_id: 1 });
+        assert!(chunk.len() < RATE * 14 / 10, "len={}", chunk.len());
     }
 }
