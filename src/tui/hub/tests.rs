@@ -623,3 +623,60 @@ async fn paid_job_completion_recovery_and_no_silent_local_switch() -> Result<()>
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn model_switcher_defaults_to_hosted_asks_before_download_and_fits_widths() {
+    let mut s = screen();
+    s.catalog = crate::model::bundled_catalog()
+        .into_iter()
+        .filter(|m| m.engine.as_deref() != Some("omnilingual") || cfg!(feature = "omni"))
+        .map(|m| crate::model::Listing {
+            size: m.files.iter().map(|f| f.size).sum(),
+            label: m.label.unwrap_or_else(|| m.version.clone()),
+            version: m.version,
+            installed: false,
+            tag: m.tag,
+            engine: m.engine.unwrap_or_else(|| "whisper".into()),
+        })
+        .collect();
+    assert!(
+        commands(&s)
+            .iter()
+            .any(|(name, a)| *name == "Model" && *a == Service)
+    );
+
+    choose(&mut s, Service);
+    for (w, h) in [(80, 24), (40, 30)] {
+        let (ui, _) = render(&mut s, w, h);
+        assert!(ui.contains("Hosted"), "{w}x{h}:\n{ui}");
+        assert!(ui.contains("Frontier 7B"), "{w}x{h}:\n{ui}");
+        assert!(ui.contains("Frontier v4"), "{w}x{h}:\n{ui}");
+        assert!(ui.contains("Frontier v3"), "{w}x{h}:\n{ui}");
+        assert!(ui.contains("Whisper-turbo"), "{w}x{h}:\n{ui}");
+        if cfg!(feature = "omni") {
+            assert!(ui.contains("Omnilingual"), "{w}x{h}:\n{ui}");
+        }
+        assert!(
+            !ui.contains("Live streams microphone audio"),
+            "no explanatory paragraph: {ui}"
+        );
+        assert!(
+            !ui.contains("Hosted · Frontier v4"),
+            "never hard-code hosted model name: {ui}"
+        );
+    }
+
+    // Picking an uninstalled model opens confirmation instead of silently switching or downloading.
+    choose(&mut s, PickModel(1));
+    assert!(s.hub.hosted, "must stay hosted before confirming download");
+    assert_eq!(s.model_card, Some(1));
+    let (confirm_ui, hits) = render(&mut s, 80, 24);
+    assert!(confirm_ui.contains("Download Frontier v4?"), "{confirm_ui}");
+    assert!(hits.iter().any(|h| h.action == Click::GetModel(1)));
+    assert!(hits.iter().any(|h| h.action == Click::ModelNotNow));
+
+    // Selecting Hosted keeps default hosted state.
+    s.model_card = None;
+    choose(&mut s, Hosted);
+    assert!(s.hub.hosted);
+}

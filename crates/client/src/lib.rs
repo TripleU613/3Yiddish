@@ -8,6 +8,7 @@ pub mod dictation;
 pub mod export;
 pub mod font;
 pub mod ledger;
+pub mod models;
 pub mod pairing;
 pub mod playback;
 pub mod playground;

@@ -33,12 +33,28 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum ModelAction {
-    /// Download the latest model from GitHub if it is newer (resumes, verifies checksums).
-    Pull,
+    /// Download the main model (or a specific version by name) from public URLs; verifies SHA-256.
+    Pull {
+        /// Optional published model version to download and activate directly without a token.
+        version: Option<String>,
+        /// Emit one JSON progress line per percent on stderr (used by the desktop/Android app).
+        #[arg(long, hide = true)]
+        progress_json: bool,
+    },
     /// Show the installed model.
     Status,
-    /// List all installed Transcribe models.
-    List,
+    /// List installed Transcribe models (or the full switcher catalog with `--catalog`).
+    List {
+        /// Include all selectable published models alongside installed ones.
+        #[arg(long)]
+        catalog: bool,
+        /// Skip fetching the remote index when listing `--catalog`.
+        #[arg(long)]
+        offline: bool,
+        /// Print machine-readable JSON (used by the desktop/Android app).
+        #[arg(long)]
+        json: bool,
+    },
     /// Switch active Transcribe model by installed version name.
     Use { version: String },
     /// Validate and install a local Frontier GGUF model file and make it active.
@@ -718,26 +734,63 @@ async fn main() -> Result<()> {
     let models = three_yiddish::paths::models();
     if let Command::Model { action } = &cli.command {
         match action {
-            ModelAction::Pull => {
-                let gated = hosted::try_gated_model().await?;
-                let (mut last, mut file) = (0u64, String::new());
+            ModelAction::Pull {
+                version: requested,
+                progress_json,
+            } => {
+                let progress_json = *progress_json;
+                let requested = requested.clone();
+                let gated = if requested.is_some() {
+                    None
+                } else {
+                    hosted::try_gated_model().await?
+                };
+                let (mut last, mut file) = (u64::MAX, String::new());
+                let (mut base, mut prev_total) = (0u64, 0u64);
                 let version = tokio::task::spawn_blocking(move || {
+                    let catalog_total = requested.as_deref().and_then(|v| {
+                        three_yiddish::model::catalog_offline(&models)
+                            .into_iter()
+                            .find(|l| l.version == v)
+                            .map(|l| l.size)
+                    });
                     let mut on_progress = |name: &str, done: u64, total: u64| {
-                        let pct = done * 100 / total.max(1);
-                        // Each file gets its own line (the next one's name may be shorter).
                         if file != name {
-                            if !file.is_empty() {
+                            if !file.is_empty() && !progress_json {
                                 eprintln!();
                             }
+                            base = base.saturating_add(prev_total);
                             file = name.to_owned();
                             last = u64::MAX;
                         }
+                        prev_total = total;
+                        let (overall_done, overall_total) = match catalog_total {
+                            Some(t) if t >= base.saturating_add(done) && t > 0 => {
+                                (base.saturating_add(done), t)
+                            }
+                            _ => (done, total),
+                        };
+                        let pct = overall_done.saturating_mul(100) / overall_total.max(1);
                         if pct != last {
                             last = pct;
-                            eprint!("\r{name}: {pct}%   ");
+                            if progress_json {
+                                eprintln!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "file": name,
+                                        "done": overall_done,
+                                        "total": overall_total,
+                                        "percent": pct.min(100),
+                                    })
+                                );
+                            } else {
+                                eprint!("\r{name}: {pct}%   ");
+                            }
                         }
                     };
-                    if let Some(m) = gated {
+                    if let Some(ver) = requested.as_deref() {
+                        three_yiddish::model::pull_one(&models, ver, &mut on_progress)
+                    } else if let Some(m) = gated {
                         three_yiddish::model::pull_gated(
                             &models,
                             &m.version,
@@ -753,11 +806,14 @@ async fn main() -> Result<()> {
                 })
                 .await?
                 .map_err(|error| {
-                    // End the progress line before the error.
-                    eprintln!();
+                    if !progress_json {
+                        eprintln!();
+                    }
                     online(error)
                 })?;
-                eprintln!();
+                if !progress_json {
+                    eprintln!();
+                }
                 println!("Transcribe model {version} is installed and active.");
             }
             ModelAction::Status => {
@@ -792,31 +848,75 @@ async fn main() -> Result<()> {
                     println!("GPU: {gpu}");
                 }
             }
-            ModelAction::List => {
+            ModelAction::List {
+                catalog,
+                offline,
+                json,
+            } => {
                 let root = std::env::current_dir()?.join(&models);
-                let list = three_yiddish::model::detailed_list(&root);
-                if list.is_empty() {
-                    println!("No Transcribe models installed.");
+                if *catalog {
+                    let online = !*offline;
+                    let resp = tokio::task::spawn_blocking(move || {
+                        three_yiddish::model::catalog_response(&root, online)
+                    })
+                    .await?;
+                    if *json {
+                        println!("{}", serde_json::to_string(&resp)?);
+                    } else {
+                        for m in &resp.models {
+                            let mark = if m.active { "*" } else { " " };
+                            let state = if m.active {
+                                "active"
+                            } else if m.installed {
+                                "installed"
+                            } else {
+                                "download"
+                            };
+                            let sub =
+                                three_yiddish_client::models::display_subtitle(m.size, &m.tag);
+                            println!("{mark} {}  ({})  {}  [{state}]", m.version, m.label, sub);
+                        }
+                    }
                 } else {
-                    for m in list {
-                        let mark = if m.active { "*" } else { " " };
-                        let size_str = if m.size >= 1_073_741_824 {
-                            format!("{:.2} GiB", m.size as f64 / 1_073_741_824.0)
-                        } else {
-                            format!("{:.1} MiB", m.size as f64 / 1_048_576.0)
-                        };
-                        let quant = m.gguf.as_ref().map_or(String::new(), |g| {
-                            format!(
-                                " [enc={} dec={} vocab={}]",
-                                g["enc_quant"].as_str().unwrap_or("?"),
-                                g["dec_quant"].as_str().unwrap_or("?"),
-                                g["vocab_size"],
-                            )
-                        });
-                        println!(
-                            "{mark} {}  ({})  engine={}{}  size={size_str}",
-                            m.version, m.label, m.engine, quant
-                        );
+                    let list = three_yiddish::model::detailed_list(&root);
+                    if *json {
+                        let items: Vec<_> = list
+                            .iter()
+                            .map(|m| {
+                                serde_json::json!({
+                                    "version": m.version,
+                                    "label": m.label,
+                                    "active": m.active,
+                                    "local": m.local,
+                                    "engine": m.engine,
+                                    "size": m.size,
+                                })
+                            })
+                            .collect();
+                        println!("{}", serde_json::to_string(&items)?);
+                    } else if list.is_empty() {
+                        println!("No Transcribe models installed.");
+                    } else {
+                        for m in list {
+                            let mark = if m.active { "*" } else { " " };
+                            let size_str = if m.size >= 1_073_741_824 {
+                                format!("{:.2} GiB", m.size as f64 / 1_073_741_824.0)
+                            } else {
+                                format!("{:.1} MiB", m.size as f64 / 1_048_576.0)
+                            };
+                            let quant = m.gguf.as_ref().map_or(String::new(), |g| {
+                                format!(
+                                    " [enc={} dec={} vocab={}]",
+                                    g["enc_quant"].as_str().unwrap_or("?"),
+                                    g["dec_quant"].as_str().unwrap_or("?"),
+                                    g["vocab_size"],
+                                )
+                            });
+                            println!(
+                                "{mark} {}  ({})  engine={}{}  size={size_str}",
+                                m.version, m.label, m.engine, quant
+                            );
+                        }
                     }
                 }
             }

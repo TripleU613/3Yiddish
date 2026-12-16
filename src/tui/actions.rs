@@ -232,6 +232,10 @@ pub(super) fn click(
             .into();
             return Ok(None);
         }
+        Click::SwitchModel if state.hub.enabled => {
+            hub::choose(state, hub::Action::Service);
+            return Ok(None);
+        }
         Click::SwitchModel if !state.catalog.is_empty() => {
             let root = crate::paths::models();
             let now = crate::model::current(&root).map(|(v, ..)| v);
@@ -244,7 +248,7 @@ pub(super) fn click(
             if pick.installed {
                 match crate::model::use_version(&root, &pick.version) {
                     Ok(()) => {
-                        state.notice = format!("Now using our {}-based model.", pick.label);
+                        state.notice = format!("Now using {}.", pick.label);
                         state.model_switch = model_switch_label(&state.catalog);
                     }
                     Err(e) => state.notice = crate::model::plain_error(&e),
@@ -265,7 +269,7 @@ pub(super) fn click(
                 return Ok(None);
             };
             state.upgrading = true;
-            let what = format!("our {}-based model", pick.label);
+            let what = pick.label.clone();
             state.progress = Some((what.clone(), 0, pick.size));
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -282,7 +286,11 @@ pub(super) fn click(
                         let _ = tx.send(Update::Progress(what.clone(), base + done, pick.size));
                     });
                 let text = match result {
-                    Ok(_) => format!("Now using our {}-based model.", pick.label),
+                    Ok(_) => {
+                        let _ =
+                            tx.send(Update::ModelReady(pick.version.clone(), pick.label.clone()));
+                        format!("Now using {}.", pick.label)
+                    }
                     Err(e) => crate::model::plain_error(&e),
                 };
                 let _ = tx.send(Update::Catalog(crate::model::catalog(&root)));

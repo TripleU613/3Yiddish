@@ -5,7 +5,18 @@ pub(super) fn draw(f: &mut Frame, s: &Screen) -> Vec<Hit> {
     let mut hits = vec![];
     let row = |y| Rect::new(0, y, area.width, 1);
     let width = usize::from(area.width);
-    let mode = if s.chat { "Chat" } else { "Transcribe" };
+    let mode = if s.chat {
+        "Chat".to_owned()
+    } else if !s.hub.hosted && s.hub.active_model_label().is_some() {
+        three_yiddish_client::models::active_chip_label(
+            false,
+            s.hub.active_model_label(),
+            "Transcribe",
+            width < 46,
+        )
+    } else {
+        "Transcribe".to_owned()
+    };
     let title = if let Some(live) = &s.live {
         let label = live.status_label();
         if label.chars().count() + mode.len() + 9 <= width {

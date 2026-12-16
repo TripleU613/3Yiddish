@@ -23,7 +23,8 @@ fn matches_alias(action: &str, label: &str, query: &str) -> bool {
         "Speech to English" => "mode translate translation audio",
         "Local chat" => "mode conversation",
         "Yiddish to English" | "English to Yiddish" => "mode translate translation text",
-        "Service" => "hosted local engine server on-device ai",
+        "Model" => "model models switcher frontier whisper omnilingual hosted local",
+        "Service" => "hosted local engine server on-device ai model",
         "Account" => "login log in sign in logout log out balance jtech credits",
         "Hosted job" => "check status recover result unfinished",
         "Notifications" => "inbox messages replies alerts updates unread",
@@ -222,6 +223,12 @@ impl State {
             );
             add("Settings", "", "Settings", false);
             add(&format!("Mode · {}", u.get_mode()), "", "Mode", false);
+            add(
+                &format!("Model · {}", u.get_active_model_label()),
+                "",
+                "Model",
+                false,
+            );
             add(
                 if u.get_rain() {
                     "Turn off Yiddish rain"

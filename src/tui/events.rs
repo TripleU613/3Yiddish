@@ -35,14 +35,23 @@ pub(super) fn apply(
             state.model_update = model;
         }
         Update::Catalog(list) => {
-            // Nothing to transcribe with yet: the first thing asked is whether to
-            // download the model (after the sharing question, if that is up).
-            let none = crate::model::current(&crate::paths::models()).is_none();
-            if !state.hub.hosted && none && list.first().is_some_and(|m| !m.installed) {
-                state.model_card = Some(0);
-            }
             state.catalog = list;
+            state.hub.refresh_active_model();
             state.model_switch = model_switch_label(&state.catalog);
+            hub::refresh_service_page(state);
+        }
+        Update::ModelReady(version, label) => {
+            state.hub.active_model = Some((version, label.clone()));
+            state.model_switch = Some(label);
+            if state.hub.enabled {
+                state.hub.hosted = false;
+                state.hub.speech = false;
+                state.hub.start_local();
+                if state.chat {
+                    switch_mode(state);
+                }
+            }
+            hub::refresh_service_page(state);
         }
         Update::Progress(label, done, total) => {
             state.progress = Some((label, done, total));

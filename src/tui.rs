@@ -90,6 +90,8 @@ enum Update {
     Upgrade(String, bool),
     /// The models that can be picked (published or on disk), found in the background.
     Catalog(Vec<crate::model::Listing>),
+    /// A requested local model finished downloading, passed SHA-256, and became active.
+    ModelReady(String, String),
     /// A download under way: what it is, bytes done and bytes in all.
     Progress(String, u64, u64),
     /// How much chat takes to download here, found in the background.
@@ -943,8 +945,11 @@ fn terminal(
             let _ = check_tx.send(Update::ChatSize(crate::chat::size().ok().flatten()));
         }
     });
+    let initial_models = crate::paths::models();
+    let initial_catalog = crate::model::catalog_offline(&initial_models);
     let mut state = Screen {
-        model_switch: model_switch_label(&[]),
+        model_switch: model_switch_label(&initial_catalog),
+        catalog: initial_catalog,
         ..Screen::default()
     };
     let demo = std::env::var_os("THREE_YIDDISH_DEMO").is_some();
@@ -981,6 +986,7 @@ fn terminal(
     }
     if !demo && !cfg!(target_os = "android") {
         state.hub.local_api = Some(local_api);
+        state.hub.refresh_active_model();
         state.hub.init(Some(signal), !local);
         if state.chat {
             state.hub.start_local();
@@ -1055,10 +1061,12 @@ fn terminal(
     let mut hits = Vec::new();
     let mut dirty = true;
     loop {
-        if !state.hub.hosted
+        if (!state.hub.hosted || state.hub.needs_catalog)
             && let Some(checks) = local_checks.take()
         {
-            crate::share::nudge(false);
+            if !state.hub.hosted {
+                crate::share::nudge(false);
+            }
             std::thread::spawn(checks);
         }
         let frame_start = std::time::Instant::now();

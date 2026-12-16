@@ -45,6 +45,16 @@ pub struct Manifest {
     /// In the published main model only: the files (beside it) that describe further models.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
+    /// Short descriptor tag shown in the model picker (e.g. "fast", "slow").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Platforms where this model is hidden (e.g. "android", "macos-x86_64").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_platforms: Vec<String>,
+    /// Additional selectable models for switcher-aware clients. Ignored by v0.9.6 and older,
+    /// which only read `also` and would otherwise auto-pull same-engine Frontier models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<Vec<Manifest>>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct File {
@@ -62,8 +72,60 @@ pub struct File {
     pub platform: Option<String>,
 }
 
+fn index_overridden() -> bool {
+    std::env::var_os("THREE_YIDDISH_MODEL_INDEX").is_some()
+}
+
 fn index_url() -> String {
     std::env::var("THREE_YIDDISH_MODEL_INDEX").unwrap_or_else(|_| DEFAULT_INDEX.into())
+}
+
+/// Models bundled in the repository's `models/latest.json` (used offline or before the remote
+/// `model-latest/model.json` includes a `catalog` array).
+pub(crate) fn bundled_catalog() -> Vec<Manifest> {
+    let Ok(main) = serde_json::from_str::<Manifest>(include_str!("../models/latest.json")) else {
+        return Vec::new();
+    };
+    expand_manifest(main, &[], false)
+}
+
+fn strip_index_fields(manifest: &Manifest) -> Manifest {
+    let mut clean = manifest.clone();
+    clean.also.clear();
+    clean.catalog = None;
+    clean
+}
+
+fn expand_manifest(
+    mut main: Manifest,
+    also: &[Manifest],
+    use_bundled_fallback: bool,
+) -> Vec<Manifest> {
+    let extra = main.catalog.take();
+    main.also.clear();
+    let mut all = vec![main];
+    let mut push_unique = |m: Manifest| {
+        if !all.iter().any(|existing| existing.version == m.version) {
+            all.push(strip_index_fields(&m));
+        }
+    };
+    for m in also {
+        push_unique(m.clone());
+    }
+    match extra {
+        Some(entries) => {
+            for m in entries {
+                push_unique(m);
+            }
+        }
+        None if use_bundled_fallback => {
+            for m in bundled_catalog() {
+                push_unique(m);
+            }
+        }
+        None => {}
+    }
+    all
 }
 
 /// The active model: (version, transcribe model path, VAD model path if shipped).
@@ -130,13 +192,13 @@ fn manifest_of(dir: &Path) -> Option<Manifest> {
     serde_json::from_slice(&std::fs::read(dir.join("model.json")).ok()?).ok()
 }
 
-/// Can this build run the model? The Omnilingual engine is not in every build.
+/// Can this build run the model? Respects compiled engines and per-model platform exclusions.
 fn runs_here(manifest: &Manifest) -> bool {
-    match manifest.engine.as_deref() {
-        None | Some("frontier") => true,
-        Some("omnilingual") => cfg!(feature = "omni"),
-        Some(_) => false,
-    }
+    let platform = three_yiddish_client::models::Platform::with_omni(cfg!(feature = "omni"));
+    platform.supports(
+        manifest.engine.as_deref().unwrap_or("whisper"),
+        &manifest.exclude_platforms,
+    )
 }
 
 /// The versions that were published at the last download; none before the first one.
@@ -240,6 +302,7 @@ pub fn plain_error(error: &anyhow::Error) -> String {
 
 /// The published models this build can run: where their files are, and the main one first.
 fn published() -> Result<(String, Vec<Manifest>)> {
+    let overridden = index_overridden();
     let index = index_url();
     let base = index
         .rsplit_once('/')
@@ -250,14 +313,14 @@ fn published() -> Result<(String, Vec<Manifest>)> {
             .context("The model index is not valid")
     };
     let main = read(&index)?;
-    let mut all = Vec::new();
+    let mut also = Vec::new();
     for name in &main.also {
         if !safe_name(name) {
             bail!("The model index has unsafe names");
         }
-        all.push(read(&format!("{base}/{name}"))?);
+        also.push(read(&format!("{base}/{name}"))?);
     }
-    all.insert(0, main);
+    let mut all = expand_manifest(main, &also, !overridden);
     all.retain(runs_here);
     Ok((base, all))
 }
@@ -271,34 +334,31 @@ fn complete(root: &Path, manifest: &Manifest) -> bool {
         })
 }
 
-/// The kinds of model on disk (None: Whisper).
-fn kinds(root: &Path) -> Vec<Option<String>> {
-    std::fs::read_dir(root)
+/// Installed model version names on disk (sorted). Keyed by version, not engine, so multiple
+/// Frontier models (7B, v3, v4) coexist without clobbering or auto-pulling each other.
+fn installed_versions(root: &Path) -> Vec<String> {
+    let mut versions: Vec<String> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| manifest_of(&entry.path()))
-        .map(|m| m.engine)
-        .collect()
+        .filter_map(|entry| manifest_of(&entry.path()).map(|m| m.version))
+        .collect();
+    versions.sort();
+    versions.dedup();
+    versions
 }
 
-/// Published models from `all` that should be downloaded for `root`:
-/// either matching an already-installed engine, or migrating to `all[0]` when none
-/// of the installed non-local engines remain published (e.g. Whisper/Omnilingual -> Frontier).
+/// Published models from `all` that should be downloaded/repaired for `root`:
+/// either matching an already-installed version, or migrating to `all[0]` when none of the
+/// installed versions remain published (e.g. an older retired release).
 fn update_candidates<'a>(root: &Path, all: &'a [Manifest]) -> Vec<&'a Manifest> {
-    let have = kinds(root);
-    let main_ver = all.first().map(|m| m.version.as_str());
-    let any_installed_still_published = all.iter().any(|p| have.contains(&p.engine));
-    all.iter()
-        .filter(|m| {
-            let is_main = Some(m.version.as_str()) == main_ver;
-            if have.is_empty() || !any_installed_still_published {
-                is_main
-            } else {
-                have.contains(&m.engine)
-            }
-        })
-        .collect()
+    let have = installed_versions(root);
+    let any_installed_still_published = all.iter().any(|p| have.contains(&p.version));
+    if have.is_empty() || !any_installed_still_published {
+        all.first().into_iter().collect()
+    } else {
+        all.iter().filter(|m| have.contains(&m.version)).collect()
+    }
 }
 
 fn wanted_from(root: &Path, all: &[Manifest]) -> bool {
@@ -322,34 +382,110 @@ pub struct Listing {
     /// Bytes to download (all of its files).
     pub size: u64,
     pub installed: bool,
+    /// Short descriptor tag (e.g. "fast", "slow").
+    pub tag: Option<String>,
+    /// Engine name ("frontier", "whisper", "omnilingual").
+    pub engine: String,
 }
 
-/// Every model this build can run, published or on disk, the main published one first.
-/// Without a connection, only what is on disk.
-pub fn catalog(root: &Path) -> Vec<Listing> {
+fn catalog_from(root: &Path, manifests: Vec<Manifest>) -> Vec<Listing> {
     let on_disk = installed(root);
-    let mut list: Vec<Listing> = published()
-        .map(|(_, all)| all)
-        .unwrap_or_default()
+    let mut list: Vec<Listing> = manifests
         .into_iter()
+        .filter(runs_here)
         .map(|m| Listing {
             installed: complete(root, &m),
             label: m.label.clone().unwrap_or_else(|| m.version.clone()),
             size: m.files.iter().map(|f| f.size).sum(),
+            tag: m.tag,
+            engine: m.engine.unwrap_or_else(|| "whisper".into()),
             version: m.version,
         })
         .collect();
     for (version, label) in on_disk {
         if !list.iter().any(|l| l.version == version) {
+            let m = manifest_of(&root.join(&version));
+            let size = m
+                .as_ref()
+                .map(|m| m.files.iter().map(|f| f.size).sum())
+                .unwrap_or(0);
+            let engine = m
+                .as_ref()
+                .and_then(|m| m.engine.clone())
+                .unwrap_or_else(|| "whisper".into());
+            let tag = m.and_then(|m| m.tag);
             list.push(Listing {
                 version,
                 label,
-                size: 0,
+                size,
                 installed: true,
+                tag,
+                engine,
             });
         }
     }
     list
+}
+
+/// Synchronous catalog with no network traffic (bundled models when un-overridden, plus on-disk).
+pub fn catalog_offline(root: &Path) -> Vec<Listing> {
+    let manifests = if index_overridden() {
+        Vec::new()
+    } else {
+        bundled_catalog()
+    };
+    catalog_from(root, manifests)
+}
+
+/// Every model this build can run, published or on disk, the main published one first.
+/// Without a connection, falls back to the bundled catalog (unless overridden) plus on-disk models.
+pub fn catalog(root: &Path) -> Vec<Listing> {
+    let manifests = match published() {
+        Ok((_, all)) => all,
+        Err(_) if !index_overridden() => bundled_catalog(),
+        Err(_) => Vec::new(),
+    };
+    catalog_from(root, manifests)
+}
+
+/// Shared catalog payload for CLI JSON output and the TUI/Slint switcher.
+pub fn catalog_response(
+    root: &Path,
+    online: bool,
+) -> three_yiddish_client::models::CatalogResponse {
+    let active = current(root).map(|(v, ..)| v);
+    let list = if online {
+        catalog(root)
+    } else {
+        catalog_offline(root)
+    };
+    let models = list
+        .into_iter()
+        .map(|l| three_yiddish_client::models::ModelEntry {
+            active: active.as_deref() == Some(l.version.as_str()),
+            version: l.version,
+            label: l.label,
+            size: l.size,
+            tag: l.tag.unwrap_or_default(),
+            engine: l.engine,
+            installed: l.installed,
+            exclude_platforms: Vec::new(),
+        })
+        .collect();
+    three_yiddish_client::models::CatalogResponse {
+        active,
+        has_omni: cfg!(feature = "omni"),
+        models,
+    }
+}
+
+/// Display label of the active installed model, if any.
+pub fn current_label(root: &Path) -> Option<String> {
+    let (version, ..) = current(root)?;
+    let label = manifest_of(&root.join(&version))
+        .and_then(|m| m.label)
+        .unwrap_or(version);
+    Some(label)
 }
 
 /// Make an installed model the active one.
@@ -429,23 +565,10 @@ fn pull_updates_from(
     install(root, all, Some(&pick), fetch, progress)
 }
 
-/// Check GitHub for published models that are not here; download and verify them. A new
-/// main model becomes the active one, except for someone using a model that is still
-/// published (it stays) or one of another kind that has its own newer version (that one
-/// takes over). Returns the version now active. `progress` gets (file name, bytes done,
-/// bytes total).
+/// Download the main published model (or verify/update already-installed published versions)
+/// without silently pulling unrelated variants from the catalog.
 pub fn pull(root: &Path, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<String> {
-    let (base, all) = published()?;
-    install(
-        root,
-        &all,
-        None,
-        &mut |file, part, progress| {
-            let url = file_url(&base, file)?;
-            download(&url, part, file.size, progress)
-        },
-        progress,
-    )
+    pull_updates(root, progress)
 }
 
 /// Download and activate a single gated Frontier GGUF using a short-lived signed HTTPS URL
@@ -480,10 +603,13 @@ pub fn pull_gated(
         label: Some("Frontier v4".into()),
         ..Default::default()
     };
-    install(
+    // Preserve existing listed versions so a single gated download does not tidy away other
+    // installed Frontier/Whisper/Omnilingual variants.
+    install_inner(
         root,
         &[manifest],
         None,
+        true,
         &mut |_file, part, progress| {
             download(signed_url, part, size, progress).map_err(|_| {
                 anyhow::anyhow!(
@@ -492,7 +618,9 @@ pub fn pull_gated(
             })
         },
         progress,
-    )
+    )?;
+    activate(root, version)?;
+    Ok(version.to_owned())
 }
 
 /// Gets one file of a model into the given place, reporting the bytes done.
@@ -510,6 +638,17 @@ fn install(
     fetch: Fetch,
     progress: &mut dyn FnMut(&str, u64, u64),
 ) -> Result<String> {
+    install_inner(root, all, pick, false, fetch, progress)
+}
+
+fn install_inner(
+    root: &Path,
+    all: &[Manifest],
+    pick: Pick,
+    merge_index: bool,
+    fetch: Fetch,
+    progress: &mut dyn FnMut(&str, u64, u64),
+) -> Result<String> {
     let main = all.first().context("The model index names no model")?;
     for manifest in all {
         if !safe_name(&manifest.version) || manifest.files.iter().any(|f| !safe_name(&f.name)) {
@@ -523,7 +662,17 @@ fn install(
     }
     std::fs::create_dir_all(root)?;
     let versions: Vec<&str> = all.iter().map(|m| m.version.as_str()).collect();
-    write_atomic(&root.join("index"), &versions.join("\n"))?;
+    if merge_index {
+        let mut merged = listed(root);
+        for v in &versions {
+            if !merged.iter().any(|existing| existing == v) {
+                merged.push((*v).to_owned());
+            }
+        }
+        write_atomic(&root.join("index"), &merged.join("\n"))?;
+    } else {
+        write_atomic(&root.join("index"), &versions.join("\n"))?;
+    }
     let chosen: Vec<&Manifest> = all.iter().filter(|m| pick.is_none_or(|p| p(m))).collect();
     for &manifest in &chosen {
         let dir = root.join(&manifest.version);
@@ -543,33 +692,29 @@ fn install(
                 }
                 std::fs::rename(&part, &target)?;
             }
-            std::fs::write(dir.join("model.json"), serde_json::to_vec_pretty(manifest)?)?;
+            let stored = strip_index_fields(manifest);
+            std::fs::write(dir.join("model.json"), serde_json::to_vec_pretty(&stored)?)?;
         }
-        // The first model is usable (and active) before the next download starts.
+        // Keep the user's explicit active choice (and any hand-installed local model). Only
+        // switch automatically on first install or when the active published version is retired.
         let now = current(root).map(|(v, ..)| v);
         let takes_over = match &now {
             None => true,
             Some(v) if versions.contains(&v.as_str()) => false,
-            Some(v) => {
-                let kind = manifest_of(&root.join(v)).and_then(|m| m.engine);
-                manifest.engine == kind
-                    || (manifest.version == main.version && !all.iter().any(|m| m.engine == kind))
-            }
+            Some(v) if manifest_of(&root.join(v)).is_some_and(|m| m.local) => false,
+            Some(_) => manifest.version == main.version,
         };
         if takes_over {
             activate(root, &manifest.version)?;
         }
     }
-    // Once the updated model is verified and active, drop rollback pointer to retired engines
-    // (e.g. old Whisper/Omnilingual after migrating to Frontier-only) so `tidy` frees them.
-    let published_engines: Vec<&Option<String>> = all.iter().map(|m| &m.engine).collect();
+    // Keep `previous` intact so rollback always works; drop only if missing or unrunnable here.
     if let Ok(prev) = std::fs::read_to_string(root.join("previous")) {
         let prev = prev.trim();
-        if !prev.is_empty()
-            && let Some(pm) = manifest_of(&root.join(prev))
-            && !pm.local
-            && !published_engines.contains(&&pm.engine)
-        {
+        let unusable = !prev.is_empty()
+            && (!root.join(prev).is_dir()
+                || manifest_of(&root.join(prev)).is_some_and(|pm| !pm.local && !runs_here(&pm)));
+        if unusable {
             let _ = std::fs::remove_file(root.join("previous"));
         }
     }
@@ -964,6 +1109,7 @@ mod tests {
                 local: false,
                 label: None,
                 also: vec![],
+                ..Default::default()
             };
             std::fs::write(
                 dir.join("model.json"),
@@ -1016,6 +1162,7 @@ mod tests {
             local: false,
             label: None,
             also: vec![],
+            ..Default::default()
         }
     }
 
@@ -1057,15 +1204,20 @@ mod tests {
         // A file that went missing is fetched again without changing the model in use.
         std::fs::remove_file(root.join("w1/w1.bin")).unwrap();
         assert_eq!(get(&root, &first), ("o1".into(), 1));
-        // New versions of both: the second model's user moves to its new version.
+        // New versions of both: when the active version (o1) is retired, `main` (w2) takes over
+        // while keeping o1 in `previous` when this build can run it (so rollback stays intact).
         let second = [published_model("w2", None), published_model("o2", omni)];
-        assert_eq!(get(&root, &second), ("o2".into(), 2));
-        assert!(root.join("w2").is_dir() && root.join("o1").is_dir());
+        assert_eq!(get(&root, &second), ("w2".into(), 2));
+        assert!(root.join("w2").is_dir());
         assert!(!root.join("w1").exists() && !root.join("old").exists());
-        // Rolling back keeps everything that is published.
-        assert_eq!(rollback(&root).unwrap(), "o1");
+        if cfg!(feature = "omni") {
+            assert!(root.join("o1").is_dir());
+            assert_eq!(rollback(&root).unwrap(), "o1");
+        } else {
+            assert!(!root.join("o1").exists());
+        }
         assert!(root.join("w2").is_dir() && root.join("o2").is_dir());
-        // A main model alone again: the second model's user moves to it.
+        // A main model alone again: the retired second model's user moves to it.
         let third = [published_model("w3", None)];
         assert_eq!(get(&root, &third), ("w3".into(), 1));
         // A first install: the main model is the active one.
@@ -1097,7 +1249,7 @@ mod tests {
         .unwrap();
         assert_eq!(fetched, 1);
         assert!(root.join("picked/w2").is_dir() && !root.join("picked/o2").exists());
-        assert_eq!(kinds(&picked), vec![None]);
+        assert_eq!(installed_versions(&picked), vec!["w2".to_owned()]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1153,10 +1305,17 @@ mod tests {
         assert_eq!(active, "2026.12.11-frontier-v2");
         assert!(!wanted_from(&root, &frontier_all));
         assert!(root.join("2026.12.11-frontier-v2").is_dir());
-        // Retired Whisper & Omnilingual folders (and stale rollback pointer) are cleaned automatically.
-        assert!(!root.join("2026.11.18").exists());
-        assert!(!root.join("2026.11.18-omni").exists());
-        assert!(!root.join("previous").exists());
+        // Retired non-previous folders are cleaned, while the single `previous` model stays for
+        // rollback when this build can still run it.
+        if cfg!(feature = "omni") {
+            assert!(!root.join("2026.11.18").exists());
+            assert!(root.join("2026.11.18-omni").is_dir());
+            assert!(root.join("previous").is_file());
+        } else {
+            assert!(root.join("2026.11.18").is_dir());
+            assert!(!root.join("2026.11.18-omni").exists());
+            assert!(root.join("previous").is_file());
+        }
 
         // `remove` refuses removing active model, and deletes inactive ones cleanly.
         assert!(remove(&root, "2026.12.11-frontier-v2").is_err());
@@ -1245,5 +1404,204 @@ mod tests {
             err.to_string().contains("run `3yiddish update` first"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn frontier_variants_coexist_without_clobbering_and_roll_back() {
+        let root =
+            std::env::temp_dir().join(format!("3y-frontier-coexist-{}", uuid::Uuid::new_v4()));
+        let catalog = [
+            published_model("2026.12.11-frontier-v2", Some("frontier")),
+            published_model("2026.12.15-frontier-v4", Some("frontier")),
+            published_model("2026.12.13-frontier-v3", Some("frontier")),
+            published_model("2026.11.18-whisper-turbo", None),
+        ];
+        let mut fake = |file: &File, part: &Path, _: &mut dyn FnMut(u64)| {
+            Ok(std::fs::write(part, file.name.trim_end_matches(".bin"))?)
+        };
+        // Fresh `pull_updates_from` downloads ONLY all[0] (Frontier 7B), not v3/v4.
+        let mut pulled = Vec::new();
+        let active = pull_updates_from(
+            &root,
+            &catalog,
+            &mut |file, part, _| {
+                pulled.push(file.name.clone());
+                Ok(std::fs::write(part, file.name.trim_end_matches(".bin"))?)
+            },
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(active, "2026.12.11-frontier-v2");
+        assert_eq!(pulled, vec!["2026.12.11-frontier-v2.bin"]);
+        assert!(
+            !wanted_from(&root, &catalog),
+            "having 7B must not mark v3 or v4 as wanted"
+        );
+
+        // Explicitly pull v3: keeps 7B on disk, does not pull v4, and keeps 7B active until activated.
+        let pick_v3 = |m: &Manifest| m.version == "2026.12.13-frontier-v3";
+        let still = install(
+            &root,
+            &catalog,
+            Some(&pick_v3),
+            &mut fake,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(still, "2026.12.11-frontier-v2");
+        assert!(root.join("2026.12.11-frontier-v2").is_dir());
+        assert!(root.join("2026.12.13-frontier-v3").is_dir());
+        assert!(!root.join("2026.12.15-frontier-v4").exists());
+
+        use_version(&root, "2026.12.13-frontier-v3").unwrap();
+        assert_eq!(current(&root).unwrap().0, "2026.12.13-frontier-v3");
+
+        // Explicitly pull v4 and activate it: all three Frontier variants coexist.
+        let pick_v4 = |m: &Manifest| m.version == "2026.12.15-frontier-v4";
+        install(
+            &root,
+            &catalog,
+            Some(&pick_v4),
+            &mut fake,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        use_version(&root, "2026.12.15-frontier-v4").unwrap();
+        assert_eq!(installed(&root).len(), 3);
+        assert_eq!(current(&root).unwrap().0, "2026.12.15-frontier-v4");
+
+        // Rollback swaps back to v3 without deleting 7B or v4.
+        assert_eq!(rollback(&root).unwrap(), "2026.12.13-frontier-v3");
+        assert_eq!(installed(&root).len(), 3);
+        assert_eq!(current(&root).unwrap().0, "2026.12.13-frontier-v3");
+
+        // Repairing with `pull_updates_from` does not clobber explicit active choice.
+        std::fs::remove_file(root.join("2026.12.11-frontier-v2/2026.12.11-frontier-v2.bin"))
+            .unwrap();
+        assert!(wanted_from(&root, &catalog));
+        let active = pull_updates_from(&root, &catalog, &mut fake, &mut |_, _, _| {}).unwrap();
+        assert_eq!(active, "2026.12.13-frontier-v3");
+        assert!(
+            root.join("2026.12.11-frontier-v2/2026.12.11-frontier-v2.bin")
+                .is_file()
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn published_latest_json_is_backward_compatible_with_v096() {
+        // Verbatim v0.9.6 Manifest & engine-keyed candidate selection logic.
+        #[derive(Clone, Deserialize)]
+        struct V096File {
+            name: String,
+            size: u64,
+        }
+        #[derive(Clone, Deserialize)]
+        struct V096Manifest {
+            version: String,
+            files: Vec<V096File>,
+            #[serde(default)]
+            engine: Option<String>,
+            #[serde(default)]
+            also: Vec<String>,
+        }
+        fn v096_complete(root: &Path, m: &V096Manifest) -> bool {
+            let dir = root.join(&m.version);
+            dir.join("model.json").is_file()
+                && m.files
+                    .iter()
+                    .all(|f| std::fs::metadata(dir.join(&f.name)).is_ok_and(|x| x.len() == f.size))
+        }
+        fn v096_update_candidates<'a>(
+            have: &[Option<String>],
+            all: &'a [V096Manifest],
+        ) -> Vec<&'a V096Manifest> {
+            let main_ver = all.first().map(|m| m.version.as_str());
+            let any = all.iter().any(|p| have.contains(&p.engine));
+            all.iter()
+                .filter(|m| {
+                    let is_main = Some(m.version.as_str()) == main_ver;
+                    if have.is_empty() || !any {
+                        is_main
+                    } else {
+                        have.contains(&m.engine)
+                    }
+                })
+                .collect()
+        }
+
+        let main: V096Manifest =
+            serde_json::from_str(include_str!("../models/latest.json")).unwrap();
+        assert_eq!(main.version, "2026.12.11-frontier-v2");
+        assert_eq!(main.engine.as_deref(), Some("frontier"));
+        assert!(
+            main.also.is_empty(),
+            "v0.9.6 must not see v3/v4 in `also` or it will auto-download all Frontier models"
+        );
+        let all = [main];
+
+        // 1. Fresh v0.9.6 install wants only Frontier 7B v2.
+        let fresh = v096_update_candidates(&[], &all);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].version, "2026.12.11-frontier-v2");
+
+        // 2. Existing v0.9.6 client with Frontier 7B v2 installed stays on 7B v2 only.
+        let has_7b = v096_update_candidates(&[Some("frontier".into())], &all);
+        assert_eq!(has_7b.len(), 1);
+        assert_eq!(has_7b[0].version, "2026.12.11-frontier-v2");
+
+        // 3. Existing v0.9.6 client with retired Whisper + Omnilingual migrates to 7B v2.
+        let retired = v096_update_candidates(&[None, Some("omnilingual".into())], &all);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].version, "2026.12.11-frontier-v2");
+
+        // 4. Smoke-check v0.9.6 completeness against an empty temp dir.
+        let tmp = std::env::temp_dir().join(format!("3y-v096-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!v096_complete(&tmp, &all[0]));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn bundled_latest_json_and_expand_manifest_precedence() {
+        let all = bundled_catalog();
+        let versions: Vec<&str> = all.iter().map(|m| m.version.as_str()).collect();
+        assert_eq!(
+            versions,
+            vec![
+                "2026.12.11-frontier-v2",
+                "2026.12.15-frontier-v4",
+                "2026.12.13-frontier-v3",
+                "2026.11.18-whisper-turbo",
+                "2026.11.18-omni",
+            ]
+        );
+        assert!(all[1].exclude_platforms.iter().any(|p| p == "android"));
+        assert!(all[2].exclude_platforms.iter().any(|p| p == "android"));
+        for m in &all {
+            for f in &m.files {
+                assert_eq!(f.sha256.len(), 64, "bad sha256 for {}", f.name);
+                if f.role != "vad" {
+                    let url = f
+                        .url
+                        .as_deref()
+                        .expect("model weights must use direct HF URL");
+                    assert!(
+                        url.starts_with("https://huggingface.co/TripleU613/"),
+                        "{url}"
+                    );
+                }
+            }
+        }
+        // Explicit `catalog: Some([])` overrides bundled fallback.
+        let mut explicit_empty = published_model("only-1", Some("frontier"));
+        explicit_empty.catalog = Some(vec![]);
+        assert_eq!(expand_manifest(explicit_empty, &[], true).len(), 1);
+
+        // `catalog: None` falls back to bundled when not overridden, stays `[main]` when overridden.
+        let legacy = published_model("2026.12.11-frontier-v2", Some("frontier"));
+        assert_eq!(expand_manifest(legacy.clone(), &[], false).len(), 1);
+        assert_eq!(expand_manifest(legacy, &[], true).len(), 5);
     }
 }

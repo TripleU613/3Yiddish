@@ -2926,26 +2926,8 @@ pub(super) fn draw_model_card(
     region: Rect,
     hits: &mut Vec<Hit>,
 ) {
-    let size = format!("about {} MB", (model.size / 1_000_000).max(1));
-    let (title, text) = if first {
-        (
-            "Download the speech model?".to_owned(),
-            format!(
-                "To write down what you say, the app needs its speech model: our {}-based one, {size}. It is free, it is downloaded once, and it stays on this computer.",
-                model.label
-            ),
-        )
-    } else {
-        let why = if model.label == "Omnilingual" {
-            " It runs on the processor and makes different mistakes than the Whisper-based model, so it is worth a try when that one gets something wrong."
-        } else {
-            ""
-        };
-        (
-            format!("Download our {}-based model?", model.label),
-            format!("It is {size}, free, and stays on this computer.{why}"),
-        )
-    };
+    let _ = first;
+    let (title, text) = three_yiddish_client::models::confirm_download(&model.label, model.size);
     question(
         frame,
         region,

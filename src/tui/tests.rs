@@ -221,6 +221,12 @@ fn a_model_is_downloaded_only_after_saying_yes() {
         label: label.into(),
         size,
         installed,
+        tag: None,
+        engine: if version == "o" {
+            "omnilingual".into()
+        } else {
+            "whisper".into()
+        },
     };
     let draw = |state: &Screen| {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -231,24 +237,21 @@ fn a_model_is_downloaded_only_after_saying_yes() {
     // First open, nothing here: the question names the model and its size.
     let mut state = Screen::default();
     state.catalog = vec![
-        listing("w", "Whisper", 575_000_000, false),
-        listing("o", "Omnilingual", 1_032_000_000, false),
+        listing("w", "Whisper-turbo", 574_041_195, false),
+        listing("o", "Omnilingual", 1_031_923_598, false),
     ];
     state.model_card = Some(0);
     let (text, hits) = draw(&state);
-    assert!(text.contains("Download the speech model?"), "{text}");
-    assert!(text.contains("about 575 MB"), "{text}");
+    assert!(text.contains("Download Whisper-turbo?"), "{text}");
+    assert!(text.contains("547 MB"), "{text}");
     assert!(hits.iter().any(|h| h.action == Click::GetModel(0)));
     assert!(hits.iter().any(|h| h.action == Click::ModelNotNow));
     // The other model, asked for with the model button.
     state.catalog[0].installed = true;
     state.model_card = Some(1);
     let (text, hits) = draw(&state);
-    assert!(
-        text.contains("Download our Omnilingual-based model?"),
-        "{text}"
-    );
-    assert!(text.contains("about 1032 MB"), "{text}");
+    assert!(text.contains("Download Omnilingual?"), "{text}");
+    assert!(text.contains("1 GB"), "{text}");
     assert!(hits.iter().any(|h| h.action == Click::GetModel(1)));
     // While it downloads, the bar fills in the middle of the top bar.
     state.model_card = None;

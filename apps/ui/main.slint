@@ -119,6 +119,7 @@ global DialogArt {
         if name == "Local engine" { return "On-device AI"; }
         if name == "Start engine" { return "Start on-device AI"; }
         if name == "Stop engine" { return "Stop on-device AI"; }
+        if name == "Download model now" { return "Download"; }
         return name;
     }
     public pure function icon(name: string) -> image {
@@ -133,7 +134,7 @@ global DialogArt {
         if name == "Last reply JSON" || name == "Full report" || name == "Summary only" || name == "Benchmark results" || name == "Evaluation results" || name == "Character accuracy" || name == "Model status" || name == "Knowledge" || name == "Open a copy" || name == "Import" || name == "Open in new session" || name == "Offline benchmark" || name == "Score transcripts" || name == "Convert saved JSON" || name == "Open transcript or session · JSON" || name == "Batch transcription" || name == "Choose reference" || name == "Choose transcripts" || name == "Choose model file" || name == "Choose benchmark model" || name == "Choose a local model" || name == "Current JSON" || name == "Original JSON" || name == "Plain text" || name == "Markdown" || name == "SubRip subtitles" || name == "WebVTT subtitles" || name == "Include readings" || name == "Include local app" || name == "Display label" || name == "Version name" || name == "Jump to latest" || name == "No match" { return @image-url("icons/desktop/page.svg"); }
         if name == "Local tools" || name == "Chat settings" || name == "Quantize GGUF" || name == "Create WAV" { return @image-url("icons/dialog/tools.svg"); }
         if name == "Owner playground" || name == "Open Playground" || name == "Playground" || name == "Playground status" { return @image-url("icons/desktop/heart.svg"); }
-        if name == "Service" || name == "Switch model" || name == "Models" || name == "Local model" || name == "Offline model" || name == "Installed models" || name.starts-with("Mode") { return @image-url("icons/desktop/layers.svg"); }
+        if name == "Service" || name == "Model" || name == "Switch model" || name == "Models" || name == "Local model" || name == "Offline model" || name == "Installed models" || name.starts-with("Mode") || name.starts-with("Model ") { return @image-url("icons/desktop/layers.svg"); }
         if name == "Hosted" || name == "Use Hosted?" || name == "Switch to Hosted" || name == "Shared speech" || name == "Shared chat" || name.starts-with("Service") { return @image-url("icons/cloud.svg"); }
         if name == "Local" || name == "Compute settings" || name == "Compute · CPU / GPU" || name == "Switch CPU / GPU" || name == "Use CPU" || name == "Use GPU" || name == "Benchmark on CPU" || name == "Benchmark on GPU" || name == "Terminal only" { return @image-url("icons/dialog/local.svg"); }
         if name == "Local engine" || name == "On-device AI" || name == "Diagnostics" || name == "Hosted job" || name == "Check status" || name == "Playback speed" || name == "Speed" { return @image-url("icons/desktop/pulse.svg"); }
@@ -943,6 +944,7 @@ component ReviewMarks inherits Rectangle {
 export struct DeviceRow { label: string, last: string, current: bool, phone: bool }
 export struct CreditRow { label: string, date: string, change: string, balance: string }
 export struct NotificationRow { title: string, body: string, date: string, unread: bool }
+export struct ModelRow { version: string, label: string, subtitle: string, badge: string, hosted: bool, active: bool, installed: bool }
 export struct Notice { preview: string, body: string, failed: bool }
 
 component NoticeCard inherits Rectangle {
@@ -1209,6 +1211,10 @@ export component AppWindow inherits Window {
     in property <[CreditRow]> credit-rows;
     in property <[DeviceRow]> device-rows;
     in property <[NotificationRow]> notification-rows;
+    in property <[ModelRow]> model-rows;
+    in property <string> active-model-label: "Hosted";
+    in property <string> active-model-compact: "Hosted";
+    callback pick-model(string);
     in property <string> panel;
     private property <bool> palette-open: root.panel == "Commands" || root.panel == "Sessions" || root.panel == "Settings";
     // Restore focus after Slint removes the modal's focused TextInput.
@@ -1935,8 +1941,18 @@ export component AppWindow inherits Window {
                 private property <bool> inline-progress: root.processing && (root.file != "" || root.finishing-live);
                 private property <bool> expanded: !self.inline-progress && !Takes.active && root.file == "" && !root.recording && !root.live;
                 private property <bool> compact: self.width < 540px;
-                private property <bool> show-mode: Terminal.chat-available || root.mode == "Speech to English" || root.mode == "Chat";
-                private property <length> mode-width: !self.show-mode ? 0px : !Terminal.chat-available ? 58px : self.compact ? 44px : 96px;
+                private property <bool> tiny: self.width < 340px;
+                private property <bool> show-mode: true;
+                mode-measure := Text {
+                    visible: false;
+                    text: composer.tiny ? "" : composer.compact ? root.active-model-compact : root.active-model-label;
+                    font-size: composer.compact ? 13px : 14px;
+                    font-weight: 400;
+                }
+                private property <length> mode-width: !self.show-mode ? 0px
+                    : self.tiny ? 44px
+                    : self.compact ? clamp(mode-measure.preferred-width + 44px, 64px, 108px)
+                    : clamp(mode-measure.preferred-width + 52px, 88px, 176px);
                 private property <length> voice-width: self.compact ? 88px : 148px;
                 private property <bool> stop-inline: root.processing && (root.can-cancel-transcription || root.finishing-live);
                 private property <length> trailing: (root.send || self.stop-inline ? 44px : self.voice-width) + 10px;
@@ -1998,7 +2014,7 @@ export component AppWindow inherits Window {
                     background: Theme.surface;
                     opacity: root.processing ? 0.65 : 1;
                     animate border-color { duration: 140ms; }
-                    if Terminal.chat-available && composer.show-mode: Rectangle { x: composer.mode-width + 5px; y: parent.height - 40px; width: 1px; height: 26px; background: Theme.line; }
+                    if composer.show-mode: Rectangle { x: composer.mode-width + 5px; y: parent.height - 40px; width: 1px; height: 26px; background: Theme.line; }
                 }
                 Rectangle {
                     visible: !composer.inline-progress; x: composer.expanded ? 58px + composer.mode-width : 0px; y: composer.expanded ? root.dock-gap + 5px : root.dock-gap;
@@ -2123,24 +2139,14 @@ export component AppWindow inherits Window {
                         art: @image-url("icons/desktop/plus.svg"); tint: Theme.icon; hint: "Attach";
                         active: root.ready; tap => { root.flyout = "Attach"; }
                     }
-                    if Terminal.chat-available && composer.show-mode: Chip {
+                    if composer.show-mode: Chip {
                         x: 54px; width: composer.mode-width; border-radius: 22px;
-                        tint: Theme.icon; relaxed: true; chevron: true; icon-size: 18px;
-                        label: composer.compact ? "" : root.mode == "Chat" ? "Chat" : root.mode == "Speech to English" ? "To EN" : "Auto";
-                        art: @image-url("icons/desktop/layers.svg");
-                        hint: root.effective-mode + " · Choose mode"; active: root.ready; tap => { root.command("Mode"); }
-                    }
-                    if !Terminal.chat-available && root.mode == "Speech to English": Rectangle {
-                        x: 58px; y: 8px; width: 52px; height: 28px; border-radius: 14px;
-                        background: Theme.tile; border-width: 1px; border-color: Theme.line;
-                        opacity: root.ready ? 1 : 0.5;
-                        Text { text: "EN ×"; color: Theme.accent; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-                        TouchArea {
-                            enabled: root.ready; mouse-cursor: pointer;
-                            accessible-role: button; accessible-label: "Speech to English, tap to switch back to Yiddish";
-                            accessible-action-default => { if root.ready { self.clicked(); } }
-                            clicked => { root.command("Transcribe"); }
-                        }
+                        tint: Theme.icon; relaxed: true; chevron: !composer.tiny;
+                        icon-size: composer.compact ? 16px : 18px;
+                        label: composer.tiny ? "" : composer.compact ? root.active-model-compact : root.active-model-label;
+                        art: root.service == "Hosted" && root.mode != "Chat" ? @image-url("icons/cloud.svg") : @image-url("icons/desktop/layers.svg");
+                        hint: root.effective-mode + " · " + root.active-model-label;
+                        active: root.ready; tap => { root.command("Mode"); }
                     }
                     if root.send: Chip {
                         x: parent.width - 49px; width: 44px; border-radius: 22px;
@@ -2443,7 +2449,7 @@ export component AppWindow inherits Window {
             background: #080c1866;
             TouchArea { clicked => { root.command("Close"); } }
             dialog-box := Rectangle {
-                private property <bool> sheet: root.narrow && (root.panel == "Mode" || root.panel == "Contribute" || root.panel == "Service" || root.panel == "JTech Forums" || root.panel == "Credit history" || root.panel == "Credits" || root.panel == "Devices" || root.panel.starts-with("Notifications") || root.panel == "My submissions" || root.panel == "Local model" || root.panel == "Hosted privacy" || root.panel == "Local tools" || root.panel == "Models" || root.panel == "Reading font" || root.panel == "Diagnostics" || root.panel == "Dictation" || root.panel == "Owner playground" || root.panel == "App updates" || root.panel == "Chat settings" || root.panel == "Export" || root.panel == "Sharing" || root.panel == "On-device AI" || root.panel == "Local history");
+                private property <bool> sheet: root.narrow && (root.panel == "Mode" || root.panel == "Contribute" || root.panel == "Service" || root.panel.starts-with("Download ") || root.panel.starts-with("Downloading ") || root.panel == "JTech Forums" || root.panel == "Credit history" || root.panel == "Credits" || root.panel == "Devices" || root.panel.starts-with("Notifications") || root.panel == "My submissions" || root.panel == "Local model" || root.panel == "Hosted privacy" || root.panel == "Local tools" || root.panel == "Models" || root.panel == "Reading font" || root.panel == "Diagnostics" || root.panel == "Dictation" || root.panel == "Owner playground" || root.panel == "App updates" || root.panel == "Chat settings" || root.panel == "Export" || root.panel == "Sharing" || root.panel == "On-device AI" || root.panel == "Local history");
                 width: self.sheet ? parent.width : min(460px, parent.width - 28px);
                 height: min(parent.height - 28px, modal.preferred-height);
                 y: self.sheet ? parent.height - self.height : (parent.height - self.height) / 2;
@@ -2472,7 +2478,7 @@ export component AppWindow inherits Window {
                                 Image { width: 22px; height: 22px; source: dialog-box.emblem; colorize: Theme.accent; image-fit: contain; }
                             }
                         }
-                        Text { horizontal-stretch: 1; overflow: elide; text: dialog-box.sign-in ? "Sign in" : (root.panel == "Live Captions" || root.panel == "Live Reader") ? "Live transcription" : root.panel == "Mode" ? "Choose a mode" : root.panel == "Contribute" ? "Earn credits" : root.width < 400px && root.panel == "Microphone access" ? "Microphone" : root.panel; color: Theme.text; vertical-alignment: center; font-weight: 600; font-size: 18px; }
+                        Text { horizontal-stretch: 1; overflow: elide; text: dialog-box.sign-in ? "Sign in" : (root.panel == "Live Captions" || root.panel == "Live Reader") ? "Live transcription" : root.panel == "Mode" ? "Model and mode" : root.panel == "Contribute" ? "Earn credits" : root.width < 400px && root.panel == "Microphone access" ? "Microphone" : root.panel; color: Theme.text; vertical-alignment: center; font-weight: 600; font-size: 18px; }
                         if !root.busy || (root.panel != "Submit for review" && root.panel != "Review clip"): Chip { dialog: true; width: 44px; art: @image-url("icons/desktop/close.svg"); tint: Theme.soft; hint: "Close"; tap => { root.command("Close"); } }
                     }
                     if root.panel == "About 3Yiddish": Rectangle {
@@ -2744,12 +2750,50 @@ export component AppWindow inherits Window {
                         text: root.upload-status != "" ? root.upload-status : root.panel == "Review clip" ? "Submitting correction…" : root.download-percent >= 0 ? "Downloading · " + root.download-percent + "%" : root.panel == "App updates" ? "Checking for updates…" : root.activity != "" ? root.activity + "…" : "Working…";
                         color: Theme.accent; wrap: word-wrap; horizontal-alignment: left;
                     }
-                    if root.actions.length > 0: action-list := ScrollView {
+                    if root.actions.length > 0 || root.model-rows.length > 0: action-list := ScrollView {
+                        private property <int> model-count: root.model-rows.length;
+                        private property <int> total-count: self.model-count + root.actions.length;
+                        private property <length> max-list-height: root.panel == "JTech Forums" ? 470px : self.model-count > 0 ? min(580px, keys.height - 140px) : 412px;
+                        private property <length> desired-height: self.model-count * 58px + (self.model-count > 0 && root.actions.length > 0 ? 15px : 0px) + root.actions.length * (root.panel == "Chat settings" || root.panel == "Mode" || root.panel == "Contribute" || root.panel == "Live Reader" || root.panel == "Live Captions" ? 64px : 52px);
                         min-height: root.panel == "Phone link" ? 46px : root.panel == "Review closed" ? 102px : 0px;
-                        preferred-height: min(root.panel == "JTech Forums" ? 470px : 412px, root.actions.length * (root.panel == "Chat settings" || root.panel == "Mode" || root.panel == "Service" || root.panel == "Contribute" || root.panel == "Live Reader" || root.panel == "Live Captions" ? 66px : 52px));
+                        preferred-height: min(self.max-list-height, self.desired-height);
                         content-width: self.visible-width;
                         VerticalLayout {
                             spacing: 6px;
+                            padding-right: action-list.desired-height > action-list.max-list-height ? 10px : 0px;
+                            for row[i] in root.model-rows: Chip {
+                                min-height: row.subtitle == "" ? 44px : 52px;
+                                border-radius: 14px;
+                                row-layout: true;
+                                dialog: true;
+                                label: row.label;
+                                caption: row.subtitle;
+                                badge: row.badge;
+                                checked-option: row.active;
+                                border: !row.active;
+                                art: row.hosted ? @image-url("icons/cloud.svg") : row.installed ? @image-url("icons/desktop/layers.svg") : @image-url("icons/desktop/download.svg");
+                                fill: row.active ? Theme.selected : Theme.tile.transparentize(0.55);
+                                tint: Theme.icon;
+                                accessible-label: row.label + (row.subtitle != "" ? ", " + row.subtitle : "") + (row.active ? ", selected" : row.installed ? ", installed" : ", download");
+                                request-focus: root.dialog-focus == i;
+                                navigate(delta) => {
+                                    if root.busy { return false; }
+                                    if i + delta >= 0 && i + delta < action-list.total-count { root.dialog-focus = i + delta; }
+                                    return true;
+                                }
+                                changed focused => {
+                                    if self.focused {
+                                        root.dialog-focus = -1;
+                                        action-list.content-y = clamp(action-list.content-y, -self.y,
+                                            max(-self.y, action-list.visible-height - self.y - self.height));
+                                    }
+                                }
+                                active: !root.busy;
+                                tap => { root.pick-model(row.version); }
+                            }
+                            if root.model-rows.length > 0 && root.actions.length > 0: Rectangle {
+                                height: 1px; background: Theme.line;
+                            }
                             for item[i] in root.actions: Chip {
                                 private property <bool> unavailable: item == "Local chat" && !Terminal.chat-available;
                                 private property <bool> danger: item == "Turn off and delete" || item == "Log out" || item == "Confirm logout" || item == "Log out device" || item == "Log out everywhere" || item == "Delete saved history" || item == "Delete version" || item == "Remove model" || item == "Disable and delete queue";
@@ -2765,17 +2809,17 @@ export component AppWindow inherits Window {
                                     item == "Speech to English" ? "English" :
                                     item == "Local chat" ? (Terminal.chat-available ? "On this device" : "Requires desktop app") :
                                     item == "Yiddish to English" ? "Written Yiddish to English" : "Written English to Yiddish";
-                                min-height: self.caption == "" ? 46px : 60px;
+                                min-height: self.caption == "" ? 46px : 58px;
                                 border-radius: 14px;
                                 row-layout: dialog-box.menu-dialog && (!self.primary || self.current);
                                 trailing: self.row-layout && self.caption == "" && !self.danger && !self.unavailable && item != "Refresh balance" && item != "Close";
                                 badge: self.unavailable ? "Desktop only" : "";
                                 border: !self.primary && !self.current && self.caption == "" && !self.danger && self.fill != transparent;
                                 dialog: true;
-                                request-focus: root.dialog-focus == i;
+                                request-focus: root.dialog-focus == action-list.model-count + i;
                                 navigate(delta) => {
                                     if root.busy { return false; }
-                                    if i + delta >= 0 && i + delta < root.actions.length { root.dialog-focus = i + delta; }
+                                    if action-list.model-count + i + delta >= 0 && action-list.model-count + i + delta < action-list.total-count { root.dialog-focus = action-list.model-count + i + delta; }
                                     return true;
                                 }
                                 changed focused => {
@@ -2789,11 +2833,11 @@ export component AppWindow inherits Window {
                                     width: parent.width - 6px; height: parent.height - 6px;
                                     border-width: 2px; border-radius: 12px; border-color: Theme.page;
                                 }
-                                private property <bool> cancel-update: root.busy && item == "Close" && (root.panel == "App updates" || root.panel == "Update available");
+                                private property <bool> cancel-update: root.busy && ((item == "Close" && (root.panel == "App updates" || root.panel == "Update available")) || (item == "Cancel" && root.panel.starts-with("Downloading ")));
                                 private property <bool> current: (root.panel == "Service" && item == root.service)
                                     || (root.panel == "Mode" && item == (root.mode == "Chat" ? "Local chat" : root.mode))
                                     || (root.panel == "Reading font" && item == (root.cousine ? "Cousine" : "System font"));
-                                private property <bool> primary: item == "Install update" || item == "Review update" || item == "Download update" || item == "Download and activate" || item == "Save session" || item == "Save correction" || item == "Save name" || item == "Save folder" || item == "Save version" || item == "Save label" || item == "Open a copy" || item == "Open in new session" || item == "Switch to Hosted" || item == "Copy submission ID" || item == "Copy result" || item == "Submit correction" || item == "Send link" || item == "Send dispute" || item == "Mark all read" || item == "Check status" || item == "Search" || item == "Create WAV" || item == "Choose ZIP" || item == "Upload ZIP" || item == "Choose reference" || item == "Activate version" || item == "Apply model" || item == "Enable owner mode" || (root.panel == "Contribution" && item == "My submissions") || self.current || (dialog-box.sign-in && item == "Log in with JTech Forums");
+                                private property <bool> primary: item == "Install update" || item == "Review update" || item == "Download update" || item == "Download and activate" || item == "Download model now" || item == "Save session" || item == "Save correction" || item == "Save name" || item == "Save folder" || item == "Save version" || item == "Save label" || item == "Open a copy" || item == "Open in new session" || item == "Switch to Hosted" || item == "Copy submission ID" || item == "Copy result" || item == "Submit correction" || item == "Send link" || item == "Send dispute" || item == "Mark all read" || item == "Check status" || item == "Search" || item == "Create WAV" || item == "Choose ZIP" || item == "Upload ZIP" || item == "Choose reference" || item == "Activate version" || item == "Apply model" || item == "Enable owner mode" || (root.panel == "Contribution" && item == "My submissions") || self.current || (dialog-box.sign-in && item == "Log in with JTech Forums");
                                 checked-option: self.current;
                                 art: item == "Transcribe" ? @image-url("icons/desktop/page.svg") : DialogArt.icon(item);
                                 accessible-label: self.unavailable ? item + ", desktop only, unavailable" : self.current ? item + ", selected" : self.hint;

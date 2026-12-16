@@ -19,6 +19,7 @@ pub(super) enum Action {
     Service,
     Hosted,
     Local,
+    PickModel(usize),
     Speech,
     ConfirmSpeech,
     English,
@@ -81,6 +82,10 @@ pub(super) struct Hub {
     locked: bool,
     pub speech: bool,
     pub to_yiddish: bool,
+    pub needs_catalog: bool,
+    pub service_open: bool,
+    pub active_model: Option<(String, String)>,
+    picker_versions: Vec<String>,
     reference: Option<PathBuf>,
     pub local_api: Option<client::LocalService>,
     pub local_start: Option<oneshot::Sender<()>>,
@@ -213,8 +218,20 @@ impl Hub {
             let _ = std::fs::remove_file(path);
         }
     }
+    pub fn active_model_label(&self) -> Option<&str> {
+        self.active_model.as_ref().map(|(_, label)| label.as_str())
+    }
+    pub fn refresh_active_model(&mut self) {
+        let root = crate::paths::models();
+        self.active_model = crate::model::current(&root).map(|(ver, ..)| {
+            let label = crate::model::current_label(&root).unwrap_or_else(|| ver.clone());
+            (ver, label)
+        });
+    }
     fn close(&mut self) {
         self.panel = None;
+        self.service_open = false;
+        self.picker_versions.clear();
         self.clear_clip();
         self.archive = None;
         self.batch = Default::default();
@@ -240,25 +257,48 @@ impl Hub {
         page.add("Service and modes", Service);
         page
     }
-    fn service_page(&self) -> Panel {
-        let mut p = Panel::new(
-            "Service and modes",
-            if self.hosted {
-                "Hosted · Live streams microphone audio. Dictation uploads on stop. Both use credits. Chat runs locally."
+    fn service_page(&mut self, catalog: &[crate::model::Listing]) -> Panel {
+        let body = if self.locked {
+            "Private Note required on this device."
+        } else {
+            ""
+        };
+        let mut p = Panel::new("Service and modes", body);
+        let entries: Vec<client::models::ModelEntry> = if catalog.is_empty() {
+            client::models::builtin_catalog()
+        } else {
+            catalog
+                .iter()
+                .map(|l| client::models::ModelEntry {
+                    version: l.version.clone(),
+                    label: l.label.clone(),
+                    size: l.size,
+                    tag: l.tag.clone().unwrap_or_default(),
+                    engine: l.engine.clone(),
+                    installed: l.installed,
+                    active: false,
+                    exclude_platforms: Vec::new(),
+                })
+                .collect()
+        };
+        let active_ver = self.active_model.as_ref().map(|(v, _)| v.as_str());
+        let platform = client::models::Platform::with_omni(cfg!(feature = "omni"));
+        self.picker_versions.clear();
+        for row in client::models::build_rows(&entries, self.hosted, active_ver, &platform) {
+            if row.hosted {
+                p.add_model(row, Hosted);
             } else {
-                "Local · Uses your configured service. Live and chat run here."
-            },
-        );
-        p.add("Hosted transcription", Hosted);
+                let idx = self.picker_versions.len();
+                self.picker_versions.push(row.version.clone());
+                p.add_model(row, PickModel(idx));
+            }
+        }
         p.add("Speech to English", Speech);
         p.add("Yiddish to English", English);
         p.add("English to Yiddish", Yiddish);
-        if self.locked {
-            p.body.push_str(" Private Note is required on this device.")
-        } else {
+        if !self.locked {
             p.toggle("Private Note", self.private, Private);
         }
-        p.add("Use local service", Local);
         p.add("Local chat", LocalChat);
         if !self.hosted {
             p.add("Local · Yiddish to English", LocalEnglish);
@@ -266,6 +306,7 @@ impl Hub {
             p.add("Diagnostics", Doctor);
         }
         p.add("Account", Account);
+        self.service_open = true;
         p
     }
 }
@@ -462,7 +503,10 @@ impl Hub {
                     self.panel = Some(self.account_page())
                 }
             }
-            Service => self.panel = Some(self.service_page()),
+            Service => {
+                self.needs_catalog = true;
+                self.panel = Some(self.service_page(&[]));
+            }
             Doctor | Speak | Knowledge | Score | Heard | Calculate => {
                 self.tools(action, value, confirmed)?
             }
@@ -485,7 +529,7 @@ impl Hub {
             }
             Private => {
                 self.private = !self.private;
-                self.panel = Some(self.service_page());
+                self.panel = Some(self.service_page(&[]));
             }
             Earn => {
                 let mut p = Panel::new(
@@ -645,7 +689,7 @@ pub(super) fn choose(s: &mut Screen, a: Action) {
     if !s.hub.enabled || s.busy || recording(s) || live_active(s) {
         return;
     }
-    if matches!(a, Local | LocalChat)
+    if matches!(a, Local | LocalChat | PickModel(_))
         && s.hub.hosted
         && s.hub.is_private()
         && s.attachment.is_some()
@@ -711,6 +755,63 @@ pub(super) fn choose(s: &mut Screen, a: Action) {
             } else {
                 s.notice = e.to_string()
             }
+        }
+        return;
+    }
+    if a == Service {
+        s.hub.needs_catalog = true;
+        if s.hub.active_model.is_none() {
+            s.hub.refresh_active_model();
+        }
+        let page = s.hub.service_page(&s.catalog);
+        s.hub.panel = Some(page);
+        return;
+    }
+    if a == Private {
+        s.hub.private = !s.hub.private;
+        let page = s.hub.service_page(&s.catalog);
+        s.hub.panel = Some(page);
+        return;
+    }
+    if let PickModel(idx) = a {
+        let Some(version) = s.hub.picker_versions.get(idx).cloned() else {
+            return;
+        };
+        if s.catalog.is_empty() {
+            s.catalog = crate::model::catalog_offline(&crate::paths::models());
+        }
+        let Some(cat_idx) = s.catalog.iter().position(|m| m.version == version) else {
+            s.hub.close();
+            s.notice = "That model is unavailable on this device.".into();
+            return;
+        };
+        let pick = s.catalog[cat_idx].clone();
+        if pick.installed {
+            let root = crate::paths::models();
+            match crate::model::use_version(&root, &pick.version) {
+                Ok(()) => {
+                    s.hub.hosted = false;
+                    s.hub.speech = false;
+                    s.hub.start_local();
+                    s.hub.active_model = Some((pick.version.clone(), pick.label.clone()));
+                    s.model_switch = Some(pick.label.clone());
+                    if s.chat {
+                        switch_mode(s);
+                    }
+                    s.hub.close();
+                    s.notice = format!("Now using {}.", pick.label);
+                }
+                Err(e) => {
+                    if let Some(p) = &mut s.hub.panel {
+                        p.body = crate::model::plain_error(&e);
+                    } else {
+                        s.notice = crate::model::plain_error(&e);
+                    }
+                }
+            }
+        } else {
+            s.hub.close();
+            s.model_card = Some(cat_idx);
         }
         return;
     }
@@ -1163,8 +1264,16 @@ pub(super) fn poll(s: &mut Screen) -> bool {
     true
 }
 
+pub(super) fn refresh_service_page(s: &mut Screen) {
+    if s.hub.service_open {
+        let page = s.hub.service_page(&s.catalog);
+        s.hub.panel = Some(page);
+    }
+}
+
 pub(super) fn commands(s: &Screen) -> Vec<(&'static str, Action)> {
     let mut commands = vec![
+        ("Model", Service),
         ("Account · JTech Forums", Account),
         ("Service and modes", Service),
     ];

@@ -4,11 +4,17 @@ use ratatui::{
     widgets::{BorderType, Clear, Wrap},
 };
 
+struct Choice {
+    label: String,
+    model: Option<client::models::PickerRow>,
+    action: Action,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     title: String,
     pub body: String,
-    choices: Vec<(String, Action)>,
+    choices: Vec<Choice>,
     selected: usize,
     scroll: u16,
     field: Option<(String, editor::Editor)>,
@@ -47,7 +53,18 @@ impl Panel {
             .unwrap_or_default()
     }
     pub fn add(&mut self, label: &str, action: Action) {
-        self.choices.push((label.to_owned(), action));
+        self.choices.push(Choice {
+            label: label.to_owned(),
+            model: None,
+            action,
+        });
+    }
+    pub fn add_model(&mut self, row: client::models::PickerRow, action: Action) {
+        self.choices.push(Choice {
+            label: row.name.clone(),
+            model: Some(row),
+            action,
+        });
     }
     pub fn toggle(&mut self, label: &str, on: bool, action: Action) {
         self.add(
@@ -81,7 +98,7 @@ impl Panel {
                         editor.insert(text, &v)
                     }
                 }
-                KeyCode::Enter => return self.choices.get(self.selected).map(|r| r.1),
+                KeyCode::Enter => return self.choices.get(self.selected).map(|r| r.action),
                 KeyCode::Tab | KeyCode::Down => self.step(true),
                 KeyCode::BackTab | KeyCode::Up => self.step(false),
                 KeyCode::PageDown => {
@@ -114,7 +131,7 @@ impl Panel {
                             if m.kind != MouseEventKind::Moved {
                                 return Some(*a);
                             }
-                            if let Some(i) = self.choices.iter().position(|r| r.1 == *a) {
+                            if let Some(i) = self.choices.iter().position(|r| r.action == *a) {
                                 self.selected = i
                             }
                         }
@@ -150,12 +167,14 @@ impl Panel {
         } else {
             0
         };
-        let available = area.height.saturating_sub(4 + field);
-        let buttons = sat_u16(self.choices.len()).min(available.saturating_sub(2));
-        let lines = sat_u16(rows.len()).min((available - buttons).min(12));
+        let available = area.height.saturating_sub(3 + field);
+        let max_lines = sat_u16(rows.len()).min(12);
+        let gap = u16::from(max_lines > 0);
+        let buttons = sat_u16(self.choices.len()).min(available.saturating_sub(gap));
+        let lines = max_lines.min(available.saturating_sub(gap + buttons));
         self.max_scroll = sat_u16(rows.len()).saturating_sub(lines);
         self.scroll = self.scroll.min(self.max_scroll);
-        let height = 4 + lines + field + buttons;
+        let height = (3 + gap + lines + field + buttons).min(area.height);
         let r = Rect::new((area.width - w) / 2, (area.height - height) / 2, w, height);
         self.bounds = r;
         let bg = Style::default().bg(surface());
@@ -206,19 +225,21 @@ impl Panel {
         if usize::from(buttons) < self.choices.len() {
             f.render_widget(
                 Paragraph::new("↕").style(accent),
-                Rect::new(r.right() - 2, r.bottom() - 2, 1, 1),
+                Rect::new(r.right() - 1, r.bottom() - 2, 1, 1),
             );
         }
         let first = (self.selected + 1).saturating_sub(buttons.into());
-        for (i, (label, action)) in self
+        let muted = bg.add_modifier(Modifier::DIM);
+        for (i, choice) in self
             .choices
             .iter()
             .enumerate()
             .skip(first)
             .take(buttons.into())
         {
-            let rect = row(3 + lines + field + sat_u16(i - first));
-            let (prefix, style) = if i == self.selected {
+            let rect = row(2 + gap + lines + field + sat_u16(i - first));
+            let is_sel = i == self.selected;
+            let (prefix, style) = if is_sel {
                 (
                     " › ",
                     accent.add_modifier(Modifier::BOLD | Modifier::REVERSED),
@@ -227,11 +248,39 @@ impl Panel {
                 ("   ", bg)
             };
             f.render_widget(Block::default().style(style), rect);
-            f.render_widget(
-                Paragraph::new(format!("{prefix}{}", clean(label))).style(style),
-                rect,
-            );
-            self.targets.push((rect, *action));
+            if let Some(model) = &choice.model {
+                let cols = usize::from(inner.saturating_sub(3));
+                let (left, right) = client::models::format_tui_row(model, cols);
+                let rw = sat_u16(right.chars().count());
+                let lw = rect.width.saturating_sub(if rw > 0 { rw + 1 } else { 0 });
+                f.render_widget(
+                    Paragraph::new(format!("{prefix}{left}")).style(if !is_sel && model.active {
+                        accent.add_modifier(Modifier::BOLD)
+                    } else {
+                        style
+                    }),
+                    Rect::new(rect.x, rect.y, lw, 1),
+                );
+                if rw > 0 {
+                    let rstyle = if is_sel {
+                        style
+                    } else if model.active {
+                        accent.add_modifier(Modifier::BOLD)
+                    } else {
+                        muted
+                    };
+                    f.render_widget(
+                        Paragraph::new(right).right_aligned().style(rstyle),
+                        Rect::new(rect.right().saturating_sub(rw), rect.y, rw, 1),
+                    );
+                }
+            } else {
+                f.render_widget(
+                    Paragraph::new(format!("{prefix}{}", clean(&choice.label))).style(style),
+                    rect,
+                );
+            }
+            self.targets.push((rect, choice.action));
         }
     }
 }

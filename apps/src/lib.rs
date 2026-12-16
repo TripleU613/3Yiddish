@@ -26,6 +26,7 @@ mod history;
 mod live;
 #[cfg(target_os = "macos")]
 mod mac_mic;
+mod models;
 mod notices;
 mod opus;
 #[cfg(not(target_os = "android"))]
@@ -132,6 +133,7 @@ enum Update {
     NotificationsCleared,
     Submissions(Vec<client::Submission>),
     GatedModel(client::GatedModel),
+    ModelActivated(String, String),
     Receipt(Result<String>, ContributionDraft),
     Reply(String, String, bool, Operation),
     Draft(String),
@@ -288,6 +290,7 @@ struct State {
     book: playground::Book,
     automatic: auto_update::Automatic,
     updater: updates::Updater,
+    models: models::Switcher,
     #[cfg(not(target_os = "android"))]
     phone: pairing::Phone,
     managed: Option<Box<client::companion::Managed>>,
@@ -339,6 +342,7 @@ fn panel(u: &AppWindow, title: &str, detail: &str, prompt: &str, actions: &[&str
     u.set_credit_rows(ModelRc::default());
     u.set_device_rows(ModelRc::default());
     u.set_notification_rows(ModelRc::default());
+    u.set_model_rows(ModelRc::default());
     if title != "Phone link" {
         u.set_phone_code(slint::Image::default());
         u.set_phone_link("".into());
@@ -704,6 +708,7 @@ impl State {
         }
         u.set_draft(s.draft.clone());
         u.set_history_distance(s.history_distance);
+        self.sync_model_labels(u);
         u.set_jump(!u.get_jump());
         self.refresh(u);
     }
@@ -1354,6 +1359,9 @@ impl State {
                     },
                 );
             }
+            Update::ModelActivated(version, label) => {
+                self.apply_model_activated(u, version, label);
+            }
             Update::Devices(sessions) => self.show_devices(u, sessions),
             Update::Renewed => {
                 self.devices.clear();
@@ -1956,7 +1964,11 @@ impl State {
             self.cancel_transcription(u);
             return Ok(());
         }
-        if c == "Close" && (self.balance.cancel_read(u) || self.cancel_update(u)) {
+        if c == "Close"
+            && (self.balance.cancel_read(u)
+                || self.cancel_update(u)
+                || self.cancel_model_download(u))
+        {
             return Ok(());
         }
         #[cfg(not(target_os = "android"))]
@@ -2294,6 +2306,14 @@ impl State {
                     palette::MODES
                 };
                 panel(u, c, "", "", modes);
+                self.populate_model_rows(u);
+                self.refresh_model_catalog(!self.models.loaded);
+            }
+            "Model" => {
+                self.dispatch_command(u, "Service")?;
+            }
+            "Download model now" => {
+                self.start_model_download(u)?;
             }
             "Full report" => {
                 panel(u, "Full report", "", "", &["Diagnostics"]);
@@ -2379,25 +2399,29 @@ impl State {
                     self.command(u, "Switch chat / transcription")?;
                 }
                 u.set_mode(c.into());
+                self.sync_model_labels(u);
                 close(u)
             }
-            "Service" => panel(
-                u,
-                c,
-                "",
-                "",
-                &[
-                    "Hosted",
-                    "Local",
-                    "Local engine",
-                    #[cfg(not(target_os = "android"))]
-                    "Local tools",
-                    #[cfg(target_os = "android")]
-                    "Models",
-                ],
-            ),
+            "Service" => {
+                panel(
+                    u,
+                    c,
+                    "",
+                    "",
+                    &[
+                        "Local engine",
+                        #[cfg(not(target_os = "android"))]
+                        "Local tools",
+                        #[cfg(target_os = "android")]
+                        "Models",
+                    ],
+                );
+                self.populate_model_rows(u);
+                self.refresh_model_catalog(!self.models.loaded);
+            }
             "Local" => {
                 use_local_service(u);
+                self.sync_model_labels(u);
                 close(u)
             }
             "Hosted" => {
@@ -2405,7 +2429,15 @@ impl State {
                     self.command(u, "Switch chat / transcription")?
                 }
                 u.set_service(c.into());
+                self.sync_model_labels(u);
                 close(u)
+            }
+            "Cancel"
+                if self.cancel_model_download(u)
+                    || u.get_panel().starts_with("Download ")
+                    || u.get_panel().starts_with("Downloading ") =>
+            {
+                close(u);
             }
             "Devices" | "Log out device" | "Log out everywhere" | "Confirm logout" | "Cancel"
             | "Renew session" | "Back to devices" => self.manage_device(u, c)?,
@@ -3361,6 +3393,7 @@ fn initial_state(tx: mpsc::Sender<Result<Update>>) -> Result<State> {
         phone: Default::default(),
         automatic: auto_update::Automatic::load(),
         updater: Default::default(),
+        models: Default::default(),
         managed: None,
         dictation: Default::default(),
         local: client::LocalService::loopback()?,
@@ -3508,6 +3541,18 @@ pub fn run() -> Result<()> {
     });
     let s = state.clone();
     let w = ui.as_weak();
+    ui.on_pick_model(move |version| {
+        if let Some(u) = w.upgrade() {
+            report(&u, s.borrow_mut().pick_model(&u, &version))
+        }
+    });
+    {
+        let mut s = state.borrow_mut();
+        s.sync_model_labels(&ui);
+        s.refresh_model_catalog(false);
+    }
+    let s = state.clone();
+    let w = ui.as_weak();
     ui.on_account_opened(move || {
         if let Some(u) = w.upgrade()
             && u.get_service() == "Hosted"
@@ -3607,6 +3652,7 @@ pub fn run() -> Result<()> {
             }
             s.poll_auto_update(&u);
             report(&u, s.progress(&u));
+            report(&u, s.poll_models(&u));
             report(&u, s.poll_transcription(&u));
             s.poll_live(&u);
             while let Ok(result) = rx.try_recv() {
@@ -3911,6 +3957,32 @@ fn hosted_dialogs_preserve_unsent_input() -> Result<()> {
     let u = AppWindow::new()?;
     let (tx, rx) = mpsc::channel();
     let mut state = initial_state(tx)?;
+    state.sync_model_labels(&u);
+    // Fresh start defaults to Hosted with no hard-coded served model name.
+    assert_eq!(u.get_service(), "Hosted");
+    assert_eq!(u.get_active_model_label(), "Hosted");
+    state.open_palette(&u, "Commands");
+    state.palette(&u, "Commands", "Model");
+    assert_eq!(u.get_actions().row_data(0).unwrap(), "Model · Hosted");
+    state.choose_entry(&u, 0)?;
+    assert_eq!(u.get_panel(), "Service");
+    assert!(u.get_model_rows().row_count() >= 4);
+    let first_row = u.get_model_rows().row_data(0).unwrap();
+    assert!(first_row.hosted && first_row.active && first_row.label == "Hosted");
+    // Picking an uninstalled local model asks first and stays on Hosted.
+    let uninstalled = u.get_model_rows().row_data(1).unwrap();
+    assert!(!uninstalled.installed);
+    state.pick_model(&u, &uninstalled.version)?;
+    assert!(u.get_panel().starts_with("Download "));
+    assert_eq!(u.get_service(), "Hosted");
+    state.command(&u, "Cancel")?;
+    assert_eq!(u.get_panel(), "");
+    assert_eq!(u.get_service(), "Hosted");
+    // Mode sheet also embeds the unified model rows above the modes.
+    state.command(&u, "Mode")?;
+    assert_eq!(u.get_panel(), "Mode");
+    assert_eq!(u.get_model_rows().row_data(0).unwrap().label, "Hosted");
+    state.command(&u, "Close")?;
     state.command(&u, "Local")?;
     u.set_draft("audio draft".into());
     state.command(&u, "New session")?;
