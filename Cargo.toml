@@ -1,7 +1,7 @@
 [package]
 name = "three-yiddish"
 default-run = "3yiddish"
-version = "0.9.7"
+version = "0.9.8"
 edition = "2024"
 publish = false
 license = "PolyForm-Noncommercial-1.0.0"
