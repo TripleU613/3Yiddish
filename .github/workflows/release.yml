@@ -1,14 +1,19 @@
-# Manual run on tag vX.Y.Z → unified GitHub release with CLI+TUI binaries, desktop GUI packages,
-# SHA256SUMS, and installers. Signed Android APKs (`3yiddish-app-android.apk` universal plus
-# `arm64-v8a` and `x86_64` splits) are produced separately by `android-release.yml` on the same
-# `vX.Y.Z` tag and attached to this release after approval.
+# Pushing a vX.Y.Z tag (or running workflow_dispatch on one) builds, signs, and publishes the
+# unified GitHub release: CLI+TUI binaries, desktop GUI packages, all three signed Android APKs
+# (universal plus arm64-v8a and x86_64), installers, and SHA256SUMS. Normal pushes build nothing.
 # `3yiddish update` and the installers read exactly these asset names.
 # Windows and Linux (x86_64 and aarch64) also get a graphics-card build (`-vulkan`) beside CPU.
-# A manual run (workflow_dispatch) on a branch builds everything and tries the installers, but
-# publishes nothing: the binaries are kept as run artifacts only.
+# A manual run (workflow_dispatch) on a branch builds desktop/CLI and checks the installers,
+# skips Android release signing, and keeps artifacts on the run without publishing.
 name: Release
 on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: write
 env:
@@ -403,10 +408,79 @@ jobs:
           Try-Install auto '' $gpuResult
           Try-Install forced gpu $gpuResult
           Stop-Process $server
+  android:
+    needs: version
+    if: github.repository == 'TripleU613/3Yiddish' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    environment: android-release
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_INCREMENTAL: 0
+      RUSTUP_TOOLCHAIN: 1.98.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check version and parity
+        run: |
+          python3 apps/android/version.py "$GITHUB_REF_NAME"
+          python3 apps/check_parity.py --strict
+      - name: Install Android build tools
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-linux-android,x86_64-linux-android
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          missing=()
+          [ -f "$ANDROID_HOME/platforms/android-35/android.jar" ] || missing+=("platforms;android-35")
+          [ -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ] || missing+=("build-tools;35.0.0")
+          [ -d "$ANDROID_HOME/ndk/30.0.16248370" ] || missing+=("ndk;30.0.16248370")
+          if (( ${#missing[@]} )); then
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$sdkmanager" ]; then
+              sdkmanager=$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -perm -u+x -print -quit 2>/dev/null || true)
+            fi
+            test -x "$sdkmanager" || { echo "sdkmanager not found under $ANDROID_HOME" >&2; exit 1; }
+            yes | "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+            "$sdkmanager" --sdk_root="$ANDROID_HOME" "${missing[@]}"
+          fi
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build release APKs (universal and per-ABI)
+        run: bash apps/android/build.sh --release "$GITHUB_REF_NAME"
+      - name: Sign and verify the packages
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_SIGNER_SHA256: ${{ vars.ANDROID_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys=$(mktemp -d "$RUNNER_TEMP/sign.XXXXXXXX")
+          trap 'rm -f "$keys/store.p12" "$keys/password"; rmdir "$keys"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$keys/store.p12"
+          printf '%s' "$ANDROID_KEYSTORE_PASSWORD" > "$keys/password"
+          unset ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD
+          python3 apps/android/sign.py "$GITHUB_REF_NAME" --keystore "$keys/store.p12" \
+            --alias 3yiddish --password-file "$keys/password" --certificate-sha256 "$ANDROID_SIGNER_SHA256"
+          cd "apps/android/build/$GITHUB_REF_NAME"
+          for apk in 3yiddish-app-android.apk 3yiddish-app-android-arm64-v8a.apk 3yiddish-app-android-x86_64.apk; do
+            sha256sum -c "$apk.sha256"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-android
+          path: |
+            apps/android/build/${{ github.ref_name }}/3yiddish-app-android.apk
+            apps/android/build/${{ github.ref_name }}/3yiddish-app-android-arm64-v8a.apk
+            apps/android/build/${{ github.ref_name }}/3yiddish-app-android-x86_64.apk
+          if-no-files-found: error
   release:
-    needs: [build, desktop, installers]
+    needs: [build, desktop, installers, android]
     # Only a tag publishes; a manual run on a branch stops after the checks above.
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && needs.build.result == 'success' && needs.desktop.result == 'success' && needs.installers.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -415,7 +489,12 @@ jobs:
           path: dist
           merge-multiple: true
       - run: cp install/install.sh install/install.ps1 dist/
-      - run: cd dist && sha256sum * > SHA256SUMS
+      - run: cd dist && LC_ALL=C sha256sum * > SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "3Yiddish $GITHUB_REF_NAME" --generate-notes --latest
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "3Yiddish $GITHUB_REF_NAME" --generate-notes --latest
+          fi

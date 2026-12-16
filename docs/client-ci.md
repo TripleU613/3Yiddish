@@ -27,15 +27,18 @@ GitHub-hosted jobs for untrusted contributions.
 
 ## GitHub Actions
 
-No push, pull request, tag creation or schedule triggers a build. Manually
-dispatch on the version-bump commit. A short preflight compares numeric X.Y.Z
-versions with the first parent before starting any build machines. An invalid
-manual dispatch fails preflight. Local commands remain available on demand.
+No normal branch push, pull request or schedule triggers a build. Pushing a
+`vX.Y.Z` tag triggers **Release** automatically; the other workflows run via
+manual dispatch on a version-bump commit. A short preflight compares numeric
+X.Y.Z versions with the first parent before starting any build machines. An
+invalid dispatch fails preflight. Local commands remain available on demand.
 
 - **Check** accepts a bump in the CLI, app or translation manifest.
 - **Translator** and **Chat smoke** accept a translation or CLI bump.
-- **Release** requires a CLI bump. Only manual dispatch on the matching vX.Y.Z
-  tag publishes. A branch run only builds and tests.
+- **Release** requires a CLI bump. Pushing a matching `vX.Y.Z` tag (or
+  dispatching on that tag) builds, signs the Android APKs, and publishes the
+  complete release with `SHA256SUMS`. A branch dispatch only builds and tests
+  (skipping Android signing and publishing).
 
 The **Check** workflow runs these lanes in parallel on GitHub-hosted Linux
 runners. It also checks macOS and Windows builds, the CLI, Vulkan and translation.
@@ -97,36 +100,19 @@ on a stable GitHub release tagged with the matching
 `vX.Y.Z` version. It checks the uploaded size and SHA-256 from GitHub. Drafts,
 prereleases and CLI tags do not enter this channel. Android users save the
 verified APK and open it in the system installer. Test that the downloaded
-checksum matches the locally signed copy. Never attach the debug, unsigned or
-rehearsal APK, or any keystore. The existing CLI release workflow does not
-publish this asset.
+checksum matches the signed copy. Never attach the debug, unsigned or
+rehearsal APK, or any keystore.
 
-### Private Android signing in GitHub Actions
+### Android signing in GitHub Actions
 
-The signing workflow requires manual dispatch on a `vX.Y.Z` tag pointing
-directly at an app version increase over its first parent. The version job,
-strict parity gate and owner review must pass. It never publishes a release.
-Review the exact tagged workflow and code before approving the environment.
-The app, signing workflow and its dependencies must be present in the target
-repository. Never sync a private working tree into a public repository to
-enable this workflow.
+The `android` job inside `.github/workflows/release.yml` runs automatically on
+matching `vX.Y.Z` tags (both tag pushes and manual tag dispatches) using the
+`android-release` environment, which is restricted by deployment policy to `v*`
+and `app-v*` tags so pull requests, forks, and branches cannot access the key.
 
 The `android-release` environment holds `ANDROID_KEYSTORE_B64` and
-`ANDROID_KEYSTORE_PASSWORD`. Its public variables are
-`ANDROID_SIGNER_SHA256` and `ANDROID_ARTIFACT_RECIPIENT`. The signing step
-uses the `3yiddish` alias. Only the encrypted tar archive is uploaded, with
-three-day retention. Keep the age identity on the work PC and in the owner's
-encrypted backup. Run the following in an empty local directory with the
-downloaded archive.
-
-```bash
-set -o pipefail
-age -d -i "${AGE_IDENTITY:?Set AGE_IDENTITY to your local identity file}" android.tar.age | tar -xf -
-sha256sum -c 3yiddish-app-android.apk.sha256 3yiddish-app-android-arm64-v8a.apk.sha256 3yiddish-app-android-x86_64.apk.sha256
-for f in 3yiddish-app-android.apk 3yiddish-app-android-arm64-v8a.apk 3yiddish-app-android-x86_64.apk; do
-  apksigner verify --print-certs "$f"
-done
-```
-
-Compare the printed certificate SHA-256 against the independently retained
-release fingerprint before transferring or installing the package.
+`ANDROID_KEYSTORE_PASSWORD`, plus the public `ANDROID_SIGNER_SHA256` variable.
+After `version.py` and strict parity pass, CI builds, signs (alias `3yiddish`),
+and verifies `3yiddish-app-android.apk`, `3yiddish-app-android-arm64-v8a.apk`,
+and `3yiddish-app-android-x86_64.apk`, then uploads them into the same release
+and `SHA256SUMS` file alongside all desktop and CLI artifacts.
