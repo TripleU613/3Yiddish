@@ -21,7 +21,6 @@ elif [[ ${1:-} == --release ]]; then
     tag=${2:?Pass a vMAJOR.MINOR.PATCH tag}
     python3 android/version.py "$tag" >/dev/null
     shift 2
-    if (( $# )); then echo "Release APKs require both architectures" >&2; exit 2; fi
     profile=release
     cargo_profile=release
     cargo_args=(--release)
@@ -38,6 +37,17 @@ work=$(mktemp -d "$out/work.XXXXXXXX")
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$work"' EXIT
 mkdir -p "$work/classes"
 if [ "$#" = 0 ]; then set -- arm64-v8a x86_64; fi
+seen_abis=" "
+for abi do
+    case "$abi" in
+        arm64-v8a | x86_64) ;;
+        *) echo "Unsupported ABI $abi" >&2; exit 1 ;;
+    esac
+    if [[ $seen_abis == *" $abi "* ]]; then
+        echo "Duplicate ABI $abi" >&2; exit 2
+    fi
+    seen_abis+="$abi "
+done
 strip=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-strip -print -quit)
 for abi do
     case "$abi" in
@@ -52,7 +62,10 @@ for abi do
     (
         export CARGO_TARGET_DIR="$PWD/target/companion"
         export CMAKE_TOOLCHAIN_FILE="$out/toolchain-$abi.cmake"
-        printf 'set(ANDROID_ABI %s)\nset(ANDROID_PLATFORM android-28)\ninclude("%s/build/cmake/android.toolchain.cmake")\n' "$abi" "$ANDROID_NDK_HOME" >"$CMAKE_TOOLCHAIN_FILE"
+        toolchain_content=$(printf 'set(ANDROID_ABI %s)\nset(ANDROID_PLATFORM android-28)\ninclude("%s/build/cmake/android.toolchain.cmake")\n' "$abi" "$ANDROID_NDK_HOME")
+        if [ ! -f "$CMAKE_TOOLCHAIN_FILE" ] || [ "$(cat "$CMAKE_TOOLCHAIN_FILE")" != "$toolchain_content" ]; then
+            printf '%s\n' "$toolchain_content" >"$CMAKE_TOOLCHAIN_FILE"
+        fi
         export WHISPER_DONT_GENERATE_BINDINGS=1 GGML_OPENMP=OFF GGML_NATIVE=OFF
         cd ..
         cargo ndk --platform 28 -t "$abi" build --locked "${cargo_args[@]}" --bin 3yiddish
@@ -66,18 +79,38 @@ python3 android/slint_ime.py "$triple" "$work/SlintAndroidJavaHelper.java"
 javac --release 11 -classpath "$ANDROID_JAR" -d "$work/classes" android/MainActivity.java "$work/SlintAndroidJavaHelper.java"
 d8 --min-api 28 --lib "$ANDROID_JAR" --output "$work" "$work/classes/org/tripleu/yiddish/MainActivity.class" "$work/classes/dev/slint/android/"*.class
 aapt2 compile --dir android/res -o "$work/res.zip"
-aapt2 link "${link_args[@]}" -I "$ANDROID_JAR" --manifest android/AndroidManifest.xml -o "$work/app.apk" "$work/res.zip"
+aapt2 link "${link_args[@]}" -I "$ANDROID_JAR" --manifest android/AndroidManifest.xml -o "$work/base.apk" "$work/res.zip"
 cd "$work"
-zip -q app.apk classes.dex
-zip -9q app.apk lib/*/*.so
-zipalign -P 16 4 app.apk aligned.apk
+zip -q base.apk classes.dex
+package_apk() {
+    local dest="$1"
+    shift
+    local staged="$work/stage.apk" aligned="$work/aligned.apk"
+    rm -f "$staged" "$aligned"
+    cp base.apk "$staged"
+    local abi
+    for abi do zip -9q "$staged" "lib/$abi/"*.so; done
+    zipalign -P 16 4 "$staged" "$aligned"
+    zipalign -c -P 16 4 "$aligned"
+    mv "$aligned" "$dest"
+    rm -f "$staged"
+}
 if [[ $profile == release ]]; then
-    zipalign -c -P 16 4 aligned.apk
     mkdir -p "$out/$tag"
-    mv aligned.apk "$out/$tag/unsigned.apk"
-    echo "$out/$tag/unsigned.apk"
+    if [ "$#" = 2 ]; then
+        package_apk "$out/$tag/unsigned.apk" "$@"
+        echo "$out/$tag/unsigned.apk"
+        for abi do
+            package_apk "$out/$tag/unsigned-$abi.apk" "$abi"
+            echo "$out/$tag/unsigned-$abi.apk"
+        done
+    else
+        package_apk "$out/$tag/unsigned-$1.apk" "$1"
+        echo "$out/$tag/unsigned-$1.apk"
+    fi
     exit 0
 fi
+package_apk "$work/aligned.apk" "$@"
 if [[ $profile == compact ]]; then name+=-Compact; fi
 # Public debug key password, generated only for this ignored build directory.
 if [ ! -f "$out/debug.jks" ]; then

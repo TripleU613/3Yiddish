@@ -221,6 +221,7 @@ export const ALLOWED_SECRETS = {
 };
 
 const ASSET_RE = /^3yiddish-app-(linux|windows|macos)-(x86_64|aarch64)\.(AppImage|msi|pkg)$/;
+const ANDROID_ASSET_RE = /^3yiddish-app-android(?:-(arm64-v8a|x86_64))?\.apk$/;
 const EXT_FOR_OS = { linux: "AppImage", windows: "msi", macos: "pkg" };
 
 export function parseValidatedReleases(raw) {
@@ -248,8 +249,9 @@ export function parseValidatedReleases(raw) {
     const size = Number(item.size);
     const hash = String(item.hash || "").toLowerCase();
     if (!/^v\d+\.\d+\.\d+$/.test(tag)) return null;
-    if (name === "3yiddish-app-android.apk") {
-      if (os !== "android" || arch !== "universal") return null;
+    const am = ANDROID_ASSET_RE.exec(name);
+    if (am) {
+      if (os !== "android" || arch !== (am[1] || "universal")) return null;
     } else {
       const m = ASSET_RE.exec(name);
       if (!m || m[1] !== os || m[2] !== arch || EXT_FOR_OS[os] !== m[3]) return null;

@@ -1,9 +1,10 @@
 slint::include_modules!();
 
 /// Matches `src/chat.rs::platform()`: local chat runs desktop-only helper
-/// binaries (`llama-server` + `3yiddish-translate`), not on Android or Intel Mac.
-pub(crate) const CHAT_AVAILABLE: bool =
-    !cfg!(target_os = "android") && !(cfg!(target_os = "macos") && cfg!(target_arch = "x86_64"));
+/// binaries (`llama-server` + `3yiddish-translate`), not on Android, Intel Mac, or Windows ARM64.
+pub(crate) const CHAT_AVAILABLE: bool = !cfg!(target_os = "android")
+    && !(cfg!(target_os = "macos") && cfg!(target_arch = "x86_64"))
+    && !(cfg!(target_os = "windows") && cfg!(target_arch = "aarch64"));
 
 #[cfg(target_os = "android")]
 mod android;

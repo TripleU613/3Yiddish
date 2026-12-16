@@ -14,6 +14,21 @@ from version import APPS, check
 
 BUILD = APPS / "android/build"
 ASSET = "3yiddish-app-android.apk"
+VARIANTS = {
+    "universal": ("unsigned.apk", ASSET, ("arm64-v8a", "x86_64"), "rehearsal-only.apk"),
+    "arm64-v8a": (
+        "unsigned-arm64-v8a.apk",
+        "3yiddish-app-android-arm64-v8a.apk",
+        ("arm64-v8a",),
+        "rehearsal-only-arm64-v8a.apk",
+    ),
+    "x86_64": (
+        "unsigned-x86_64.apk",
+        "3yiddish-app-android-x86_64.apk",
+        ("x86_64",),
+        "rehearsal-only-x86_64.apk",
+    ),
+}
 TOOLS = (
     Path(os.getenv("ANDROID_HOME", Path.home() / "Android/Sdk")) / "build-tools/35.0.0"
 )
@@ -40,12 +55,12 @@ def check_contents(apk, abis=("arm64-v8a", "x86_64")):
                 raise SystemExit(f"Empty APK entry: {name}")
 
 
-def inspect(apk, tag, code):
+def inspect(apk, tag, code, abis=("arm64-v8a", "x86_64")):
     badging = run(TOOLS / "aapt", "dump", "badging", apk)
     expected = f"package: name='org.tripleu.yiddish' versionCode='{code}' versionName='{tag[1:]}'"
     if not badging.startswith(expected) or "application-debuggable" in badging:
         raise SystemExit("Refusing mismatched or debuggable APK")
-    check_contents(apk)
+    check_contents(apk, abis)
     run(TOOLS / "zipalign", "-c", "-P", "16", "4", apk)
 
 
@@ -61,9 +76,45 @@ def signer(apk):
     return fingerprints[0].lower()
 
 
+def sign_variant(source, dest, abis, tag, code, work, signing, expected, rehearse):
+    candidate = work / "candidate.apk"
+    shutil.copyfile(source, candidate)
+    inspect(candidate, tag, code, abis)
+    root = APPS.parent
+    with ZipFile(candidate, "a") as package:
+        for path in [
+            root / "LICENSE",
+            root / "NOTICE",
+            *sorted((root / "licenses").glob("*.txt")),
+        ]:
+            package.write(path, "assets/legal/" + path.name)
+    aligned = work / "aligned.apk"
+    run(TOOLS / "zipalign", "-P", "16", "4", candidate, aligned)
+    signed = work / "signed.apk"
+    subprocess.run([*signing, "--out", signed, aligned], check=True)
+    inspect(signed, tag, code, abis)
+    actual = signer(signed)
+    if not rehearse and actual != expected:
+        raise SystemExit("Release signer differs from the approved certificate")
+    with signed.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if rehearse:
+        signed.replace(dest)
+    else:
+        os.link(signed, dest)
+    dest.with_suffix(".apk.sha256").write_text(f"{digest}  {dest.name}\n")
+    print(f"Verified {dest} ({dest.stat().st_size:,} bytes)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
+    parser.add_argument(
+        "--abi",
+        choices=("all", *VARIANTS),
+        default="all",
+        help="Variant to sign (default: all — universal, arm64-v8a and x86_64)",
+    )
     parser.add_argument("--keystore", type=Path)
     parser.add_argument("--alias")
     parser.add_argument(
@@ -76,13 +127,11 @@ def main():
     args = parser.parse_args()
     code = check(args.tag)
     folder = BUILD / args.tag
-    source = folder / "unsigned.apk"
-    if not source.is_file():
-        parser.error("Build the unsigned APK for this tag first")
+    selected = list(VARIANTS) if args.abi == "all" else [args.abi]
+    expected = None
     if args.rehearse:
         if args.keystore or args.alias or args.certificate_sha256 or args.password_file:
             parser.error("Rehearsal cannot use release credentials")
-        dest = folder / "rehearsal-only.apk"
     else:
         if not args.keystore or not args.alias or not args.certificate_sha256:
             parser.error("Provide an external keystore, alias and certificate SHA-256")
@@ -94,24 +143,24 @@ def main():
         expected = args.certificate_sha256.lower().replace(":", "")
         if not re.fullmatch("[a-f0-9]{64}", expected):
             parser.error("Expected a SHA-256 certificate fingerprint")
-        dest = folder / ASSET
-        if dest.exists():
-            parser.error("A signed artifact already exists for this version")
+        if args.password_file and (
+            args.password_file.resolve().is_relative_to(APPS.parent)
+            or not args.password_file.is_file()
+            or args.password_file.stat().st_mode & 0o077
+        ):
+            parser.error("Use an owner-only password file outside the checkout")
+    plan = []
+    for variant in selected:
+        src_name, asset_name, abis, rehearsal_name = VARIANTS[variant]
+        source = folder / src_name
+        if not source.is_file():
+            parser.error(f"Build {src_name} for this tag first")
+        dest = folder / (rehearsal_name if args.rehearse else asset_name)
+        if not args.rehearse and dest.exists():
+            parser.error(f"A signed artifact already exists: {dest.name}")
+        plan.append((variant, source, dest, abis))
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         work = Path(tmp)
-        candidate = work / "candidate.apk"
-        shutil.copyfile(source, candidate)
-        inspect(candidate, args.tag, code)
-        root = APPS.parent
-        with ZipFile(candidate, "a") as package:
-            for path in [
-                root / "LICENSE",
-                root / "NOTICE",
-                *sorted((root / "licenses").glob("*.txt")),
-            ]:
-                package.write(path, "assets/legal/" + path.name)
-        aligned = work / "aligned.apk"
-        run(TOOLS / "zipalign", "-P", "16", "4", candidate, aligned)
         signing = [TOOLS / "apksigner", "sign"]
         if args.rehearse:
             key = work / "test.p12"
@@ -136,27 +185,11 @@ def main():
             # apksigner prompts in the terminal. Never pass a release password in argv.
             signing += ["--ks", args.keystore, "--ks-key-alias", args.alias]
             if args.password_file:
-                if (
-                    args.password_file.resolve().is_relative_to(APPS.parent)
-                    or not args.password_file.is_file()
-                    or args.password_file.stat().st_mode & 0o077
-                ):
-                    parser.error("Use an owner-only password file outside the checkout")
                 signing += ["--ks-pass", f"file:{args.password_file}"]
-        signed = work / "signed.apk"
-        subprocess.run([*signing, "--out", signed, aligned], check=True)
-        inspect(signed, args.tag, code)
-        actual = signer(signed)
-        if not args.rehearse and actual != expected:
-            raise SystemExit("Release signer differs from the approved certificate")
-        with signed.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if args.rehearse:
-            signed.replace(dest)
-        else:
-            os.link(signed, dest)
-        dest.with_suffix(".apk.sha256").write_text(f"{digest}  {dest.name}\n")
-        print(f"Verified {dest} ({dest.stat().st_size:,} bytes)")
+        for variant, source, dest, abis in plan:
+            sub = work / variant
+            sub.mkdir()
+            sign_variant(source, dest, abis, args.tag, code, sub, signing, expected, args.rehearse)
 
 
 if __name__ == "__main__":

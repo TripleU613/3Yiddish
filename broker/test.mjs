@@ -1620,6 +1620,9 @@ test("Owner-only dynamic config, encrypted secrets, scoped agent tokens, lockout
     {
       app_releases_json: [
         { name: "3yiddish-app-linux-x86_64.AppImage", tag: "v0.9.0", os: "linux", arch: "x86_64", size: 12345, hash: fakeHash },
+        { name: "3yiddish-app-android.apk", tag: "v0.9.0", os: "android", arch: "universal", size: 42000, hash: fakeHash },
+        { name: "3yiddish-app-android-arm64-v8a.apk", tag: "v0.9.0", os: "android", arch: "arm64-v8a", size: 21000, hash: fakeHash },
+        { name: "3yiddish-app-android-x86_64.apk", tag: "v0.9.0", os: "android", arch: "x86_64", size: 21000, hash: fakeHash },
       ],
     },
     undefined,

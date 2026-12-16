@@ -53,7 +53,7 @@
 
 Download the app from **[3yiddish.tripleu.org](https://3yiddish.tripleu.org)** or **[GitHub Releases](https://github.com/TripleU613/3Yiddish/releases)**.
 
-Android ships as a single APK. Optional offline models are downloaded inside the app.
+Android ships as a universal APK plus smaller per-architecture APKs (`arm64-v8a` and `x86_64`). Optional offline models are downloaded inside the app.
 
 To build from source, see [docs/client-ci.md](docs/client-ci.md).
 

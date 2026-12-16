@@ -66,8 +66,8 @@ bash apps/android/build.sh --release "$tag"
 python3 apps/android/sign.py "$tag" --rehearse
 ```
 
-The build creates `apps/android/build/$tag/unsigned.apk` for ARM64 and x86-64, bundling the matching CLI engine without any model weights.
-Rehearsal signs a separate `rehearsal-only.apk` with a disposable identity
+The build creates `apps/android/build/$tag/unsigned.apk` (universal, ARM64 and x86-64) plus `unsigned-arm64-v8a.apk` and `unsigned-x86_64.apk`, bundling the matching CLI engine without any model weights. Pass a single ABI (`arm64-v8a` or `x86_64`) after `"$tag"` to build only that split.
+Rehearsal signs separate `rehearsal-only*.apk` files with one disposable identity
 and checks its signature, package ID, version, debug flag, alignment and
 archive contents. Install this only in a fresh disposable emulator. Each
 rehearsal has a new identity. A production APK cannot update a debug or
@@ -85,14 +85,15 @@ Git, CI or logs.
 ```bash
 python3 apps/android/sign.py "$tag" --keystore "$KEYSTORE_PATH" \
   --alias "$SIGNING_ALIAS" --certificate-sha256 "$CERTIFICATE_SHA256"
-(cd "apps/android/build/$tag" && sha256sum -c 3yiddish-app-android.apk.sha256)
+(cd "apps/android/build/$tag" && sha256sum -c 3yiddish-app-android.apk.sha256 3yiddish-app-android-arm64-v8a.apk.sha256 3yiddish-app-android-x86_64.apk.sha256)
 ```
 
 Before publication, run `python3 apps/check_parity.py --strict`, review the
 working tree and verify the exact signed artifact on real hardware, including
 an upgrade from the prior same-key release. Resolve all failures and get
-Usher's release approval. The native updater expects the exact asset
-`3yiddish-app-android.apk` on a stable GitHub release tagged with the matching
+Usher's release approval. The native updater prefers `3yiddish-app-android-arm64-v8a.apk` or
+`3yiddish-app-android-x86_64.apk` and falls back to `3yiddish-app-android.apk`
+on a stable GitHub release tagged with the matching
 `vX.Y.Z` version. It checks the uploaded size and SHA-256 from GitHub. Drafts,
 prereleases and CLI tags do not enter this channel. Android users save the
 verified APK and open it in the system installer. Test that the downloaded
@@ -121,8 +122,10 @@ downloaded archive.
 ```bash
 set -o pipefail
 age -d -i "${AGE_IDENTITY:?Set AGE_IDENTITY to your local identity file}" android.tar.age | tar -xf -
-sha256sum -c 3yiddish-app-android.apk.sha256
-apksigner verify --print-certs 3yiddish-app-android.apk
+sha256sum -c 3yiddish-app-android.apk.sha256 3yiddish-app-android-arm64-v8a.apk.sha256 3yiddish-app-android-x86_64.apk.sha256
+for f in 3yiddish-app-android.apk 3yiddish-app-android-arm64-v8a.apk 3yiddish-app-android-x86_64.apk; do
+  apksigner verify --print-certs "$f"
+done
 ```
 
 Compare the printed certificate SHA-256 against the independently retained

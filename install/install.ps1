@@ -5,7 +5,12 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $repo = 'TripleU613/3Yiddish'
-$t = 'x86_64-pc-windows-msvc'
+$cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$t = switch ($cpu) {
+  'AMD64' { 'x86_64-pc-windows-msvc' }
+  'ARM64' { 'aarch64-pc-windows-msvc' }
+  default { throw "3Yiddish has no build for Windows $cpu yet." }
+}
 $base = if ($env:THREE_YIDDISH_BASE) { $env:THREE_YIDDISH_BASE } else { "https://github.com/$repo/releases/latest/download" }
 $dir = if ($env:THREE_YIDDISH_BIN) { $env:THREE_YIDDISH_BIN } else { Join-Path $env:LOCALAPPDATA '3yiddish\bin' }
 New-Item -ItemType Directory -Force $dir | Out-Null

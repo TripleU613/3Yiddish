@@ -1,8 +1,9 @@
 # Manual run on tag vX.Y.Z → unified GitHub release with CLI+TUI binaries, desktop GUI packages,
-# SHA256SUMS, and installers. Signed Android APK (`3yiddish-app-android.apk`) is produced separately
-# by `android-release.yml` on the same `vX.Y.Z` tag and attached to this release after approval.
+# SHA256SUMS, and installers. Signed Android APKs (`3yiddish-app-android.apk` universal plus
+# `arm64-v8a` and `x86_64` splits) are produced separately by `android-release.yml` on the same
+# `vX.Y.Z` tag and attached to this release after approval.
 # `3yiddish update` and the installers read exactly these asset names.
-# Windows and Linux x86_64 also get a graphics-card build (`-vulkan`) beside the regular one.
+# Windows and Linux (x86_64 and aarch64) also get a graphics-card build (`-vulkan`) beside CPU.
 # A manual run (workflow_dispatch) on a branch builds everything and tries the installers, but
 # publishes nothing: the binaries are kept as run artifacts only.
 name: Release
@@ -14,6 +15,7 @@ env:
   # Pinned Vulkan SDK (headers, loader import library, glslc) for the graphics-card builds.
   VULKAN_SDK_VERSION: 1.4.313.0
   VULKAN_SDK_WINDOWS_SHA256: b643ca8ab4aea5c47b9c4e021a0b33b3a13871bf1d8131e162a9e48c257c4694
+  VULKAN_SDK_WINDOWS_ARM64_SHA256: b19a8683df982d302fec07c110962153f02a2e5cf1e5118ff72d8532aa5fc567
 jobs:
   version:
     uses: ./.github/workflows/version.yml
@@ -33,8 +35,11 @@ jobs:
           - { os: macos-15-intel, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, vulkan: true, suffix: -vulkan }
-          # Phones: Termux on Android (64-bit ARM).
-          - { os: ubuntu-22.04, target: aarch64-linux-android, ndk: true }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, ext: .exe }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, ext: .exe, vulkan: true, suffix: -vulkan }
+          # Phones and tablets: Termux on Android (64-bit ARM and x86_64).
+          - { os: ubuntu-22.04, target: aarch64-linux-android, ndk: true, abi: arm64-v8a }
+          - { os: ubuntu-22.04, target: x86_64-linux-android, ndk: true, abi: x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -88,16 +93,22 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:\VulkanSDK
-          key: vulkan-sdk-windows-${{ env.VULKAN_SDK_VERSION }}
+          key: vulkan-sdk-windows-${{ matrix.target == 'aarch64-pc-windows-msvc' && 'arm64-' || '' }}${{ env.VULKAN_SDK_VERSION }}
       - if: matrix.vulkan && runner.os == 'Windows' && steps.vulkan-sdk.outputs.cache-hit != 'true'
         name: Vulkan SDK (Windows)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $v = $env:VULKAN_SDK_VERSION
+          $arm = '${{ matrix.target }}' -eq 'aarch64-pc-windows-msvc'
+          $plat = if ($arm) { 'warm' } else { 'windows' }
+          $arch = if ($arm) { 'ARM64' } else { 'X64' }
+          $want = if ($arm) { $env:VULKAN_SDK_WINDOWS_ARM64_SHA256 } else { $env:VULKAN_SDK_WINDOWS_SHA256 }
           $f = Join-Path $env:RUNNER_TEMP 'vulkansdk.exe'
-          curl.exe -fsSL --retry 3 -o $f "https://sdk.lunarg.com/sdk/download/$v/windows/vulkansdk-windows-X64-$v.exe"
-          if ((Get-FileHash $f -Algorithm SHA256).Hash.ToLower() -ne $env:VULKAN_SDK_WINDOWS_SHA256) { throw 'Vulkan SDK installer failed its checksum' }
+          curl.exe -fsSL --retry 3 -o $f "https://sdk.lunarg.com/sdk/download/$v/$plat/vulkansdk-windows-$arch-$v.exe"
+          if ((Get-FileHash $f -Algorithm SHA256).Hash.ToLower() -ne $want) { throw 'Vulkan SDK installer failed its checksum' }
           $p = Start-Process $f -Wait -PassThru -ArgumentList '--root', "C:\VulkanSDK\$v", '--accept-licenses', '--default-answer', '--confirm-command', 'install'
+          Remove-Item $f -Force -ErrorAction SilentlyContinue
           if ($p.ExitCode -ne 0) { throw "Vulkan SDK installer exited with $($p.ExitCode)" }
       - if: matrix.vulkan && runner.os == 'Windows'
         shell: pwsh
@@ -109,9 +120,21 @@ jobs:
           # Windows 260-character path limit under the normal checkout path.
           "CARGO_TARGET_DIR=C:\t" >> $env:GITHUB_ENV
           "$sdk\Bin" >> $env:GITHUB_PATH
-      - run: rustup toolchain install 1.98.0 --profile minimal && rustup default 1.98.0
+      - shell: bash
+        run: |
+          set -euo pipefail
+          tc=1.98.0
+          if [[ "${{ matrix.ndk }}" != true && "${{ matrix.target }}" == aarch64-pc-windows-msvc ]]; then
+            tc=1.98.0-aarch64-pc-windows-msvc
+          fi
+          rustup toolchain install "$tc" --profile minimal && rustup default "$tc"
+          if [[ "${{ matrix.ndk }}" != true ]]; then
+            host=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+            echo "rustc host: $host"
+            test "$host" = "${{ matrix.target }}"
+          fi
       - if: matrix.ndk
-        run: rustup target add aarch64-linux-android && cargo install cargo-ndk --locked
+        run: rustup target add "${{ matrix.target }}" && cargo install cargo-ndk --locked
       - name: Version matches tag
         if: github.ref_type == 'tag'
         shell: bash
@@ -119,9 +142,9 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          # Released x86 binaries target a safe baseline (AVX2, about 2013 on) instead of the
-          # build machine's own CPU, which could crash older processors.
-          if [[ "${{ matrix.target }}" == x86_64-* ]]; then
+          # Released desktop x86_64 binaries target a safe baseline (AVX2, about 2013 on) instead
+          # of the build machine's own CPU; Android x86_64 keeps the NDK baseline for tablets/emulators.
+          if [[ "${{ matrix.target }}" == x86_64-* && "${{ matrix.ndk }}" != true ]]; then
             export GGML_NATIVE=OFF GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON
           else
             export GGML_NATIVE=OFF
@@ -132,11 +155,11 @@ jobs:
             # file carries it inside and needs only Android's own system libraries.
             mkdir -p "$RUNNER_TEMP/cxx" && echo 'INPUT(-lc++_static -lc++abi)' > "$RUNNER_TEMP/cxx/libc++_shared.so"
             export RUSTFLAGS="-L native=$RUNNER_TEMP/cxx"
-            cargo ndk -t arm64-v8a -P 24 build --release --locked --bin 3yiddish
-            if readelf -d target/aarch64-linux-android/release/3yiddish | grep -E 'NEEDED' | grep -v -E 'lib(c|m|dl|log)\.so'; then
+            cargo ndk -t "${{ matrix.abi }}" -P 24 build --release --locked --bin 3yiddish
+            if readelf -d "target/${{ matrix.target }}/release/3yiddish" | grep -E 'NEEDED' | grep -v -E 'lib(c|m|dl|log)\.so'; then
               echo "The Android build needs a library phones do not have." >&2; exit 1
             fi
-            mkdir -p target/release && cp target/aarch64-linux-android/release/3yiddish target/release/
+            mkdir -p target/release && cp "target/${{ matrix.target }}/release/3yiddish" target/release/
           else
             # Every computer build carries the second engine (Omnilingual); phones do not.
             features=omni
@@ -168,7 +191,7 @@ jobs:
           fi
       - shell: bash
         run: mkdir -p dist && cp "${CARGO_TARGET_DIR:-target}/release/3yiddish${{ matrix.ext }}" dist/3yiddish-${{ matrix.target }}${{ matrix.suffix }}${{ matrix.ext }}
-      # What the Linux x86_64 builds need from the system: the graphics-card build adds only
+      # What the Linux builds need from the system: the graphics-card build adds only
       # the Vulkan library, and the regular build must not need it.
       - if: endsWith(matrix.target, '-unknown-linux-gnu')
         name: Linked libraries
@@ -203,6 +226,7 @@ jobs:
           - { os: macos-15, target: aarch64-apple-darwin, kind: macos-zip, arch: aarch64 }
           - { os: macos-15-intel, target: x86_64-apple-darwin, kind: macos-zip, arch: x86_64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, kind: win-zip, arch: x86_64 }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, kind: win-zip, arch: aarch64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -216,7 +240,17 @@ jobs:
           test "v$(grep -m1 '^version' crates/client/Cargo.toml | cut -d'"' -f2)" = "${GITHUB_REF_NAME}"
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config librsvg2-bin file desktop-file-utils
-      - run: rustup toolchain install 1.98.0 --profile minimal && rustup default 1.98.0
+      - shell: bash
+        run: |
+          set -euo pipefail
+          tc=1.98.0
+          if [[ "${{ matrix.target }}" == aarch64-pc-windows-msvc ]]; then
+            tc=1.98.0-aarch64-pc-windows-msvc
+          fi
+          rustup toolchain install "$tc" --profile minimal && rustup default "$tc"
+          host=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          echo "rustc host: $host"
+          test "$host" = "${{ matrix.target }}"
       - name: Build Slint desktop app
         run: cargo build --release --locked --manifest-path apps/Cargo.toml --bin 3yiddish
       - uses: actions/download-artifact@v8
@@ -293,7 +327,7 @@ jobs:
           Copy-Item "cli/3yiddish-${{ matrix.target }}.exe" stage/3Yiddish/3yiddish-cli.exe
           Copy-Item LICENSE, NOTICE stage/3Yiddish/
           if (Test-Path licenses/*.txt) { Copy-Item licenses/*.txt stage/3Yiddish/licenses/ }
-          Compress-Archive -Path stage/3Yiddish -DestinationPath dist/3yiddish-app-windows-x86_64.zip -Force
+          Compress-Archive -Path stage/3Yiddish -DestinationPath "dist/3yiddish-app-windows-${{ matrix.arch }}.zip" -Force
           Get-ChildItem dist
       - uses: actions/upload-artifact@v7
         with:
@@ -306,7 +340,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest]
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
@@ -326,7 +364,7 @@ jobs:
         run: |
           python3 -m http.server 8000 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
           sleep 2
-          t=x86_64-unknown-linux-gnu
+          t=${{ matrix.target }}
           try() { # try NAME VARIANT EXPECTED-FILE EXPECTED-LINE
             THREE_YIDDISH_BIN="$RUNNER_TEMP/$1" THREE_YIDDISH_VARIANT="$2" sh install/install.sh | tee "$RUNNER_TEMP/$1.txt"
             cmp "$RUNNER_TEMP/$1/3yiddish" "dist/$3"
@@ -348,7 +386,7 @@ jobs:
         run: |
           $server = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', '8000', '--bind', '127.0.0.1', '--directory', 'dist'
           Start-Sleep 3
-          $t = 'x86_64-pc-windows-msvc'
+          $t = '${{ matrix.target }}'
           $loader = Test-Path "$env:WINDIR\System32\vulkan-1.dll"
           Write-Host "vulkan-1.dll present: $loader"
           function Try-Install($name, $variant, $expected) {

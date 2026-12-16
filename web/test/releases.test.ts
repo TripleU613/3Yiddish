@@ -99,16 +99,20 @@ test(
   },
 )
 
-test('Android exposes only the stable universal APK, without desktop scripts', () => {
-  const name = '3yiddish-app-android.apk'
+test('Android exposes only stable universal and per-ABI APKs, without desktop scripts', () => {
+  const universal = '3yiddish-app-android.apk'
+  const arm64 = '3yiddish-app-android-arm64-v8a.apk'
+  const x64 = '3yiddish-app-android-x86_64.apk'
   const files = packages([
-    { ...release, assets: [name, 'unsigned.apk', '3Yiddish-debug.apk', 'rehearsal-only.apk']
+    { ...release, assets: [universal, arm64, x64, '3yiddish-app-android-armeabi-v7a.apk', 'unsigned.apk', '3Yiddish-debug.apk', 'rehearsal-only.apk']
       .map(name => ({ ...asset, name })) },
-    { ...release, tag_name: 'v1.11.0', prerelease: true, assets: [{ ...asset, name }] },
+    { ...release, tag_name: 'v1.11.0', prerelease: true, assets: [{ ...asset, name: universal }] },
   ])
-  assert.deepEqual(files, [{
-    name, tag: release.tag_name, os: 'android', arch: 'universal',
-    size: asset.size, hash: asset.digest.slice(7),
-  }])
+  const hash = asset.digest.slice(7)
+  assert.deepEqual(files, [
+    { name: universal, tag: release.tag_name, os: 'android', arch: 'universal', size: asset.size, hash },
+    { name: arm64, tag: release.tag_name, os: 'android', arch: 'arm64-v8a', size: asset.size, hash },
+    { name: x64, tag: release.tag_name, os: 'android', arch: 'x86_64', size: asset.size, hash },
+  ])
   assert.deepEqual(installers(files), {})
 })

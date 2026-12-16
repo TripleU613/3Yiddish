@@ -1,7 +1,7 @@
 #!/bin/sh
 # 3Yiddish installer (Linux, macOS, Android/Termux):
 #   curl -fsSL https://github.com/TripleU613/3Yiddish/releases/latest/download/install.sh | sh
-# Linux x86_64 has two builds: one that uses the graphics card (Vulkan) and a regular one.
+# Linux x86_64 and aarch64 have two builds: one that uses the graphics card (Vulkan) and a regular one.
 # The installer picks; THREE_YIDDISH_VARIANT=cpu or =gpu forces the choice.
 set -eu
 REPO=TripleU613/3Yiddish
@@ -10,6 +10,7 @@ os=$(uname -s)
 if [ "$(uname -o 2>/dev/null)" = Android ] || [ -n "${TERMUX_VERSION:-}" ]; then os=Android; fi
 case "$os-$(uname -m)" in
   Android-aarch64 | Android-arm64) t=aarch64-linux-android ;;
+  Android-x86_64) t=x86_64-linux-android ;;
   Linux-x86_64) t=x86_64-unknown-linux-gnu ;;
   Linux-aarch64 | Linux-arm64) t=aarch64-unknown-linux-gnu ;;
   Darwin-x86_64) t=x86_64-apple-darwin ;;

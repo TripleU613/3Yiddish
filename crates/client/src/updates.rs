@@ -25,15 +25,27 @@ fn version(raw: &str) -> Option<[u64; 3]> {
     ])
 }
 
+const ANDROID_UNIVERSAL: &str = "3yiddish-app-android.apk";
+
 pub fn asset(os: &str, arch: &str) -> Result<String> {
     let ext = match (os, arch) {
-        ("android", "aarch64" | "x86_64") => return Ok("3yiddish-app-android.apk".into()),
+        ("android", "aarch64") => return Ok("3yiddish-app-android-arm64-v8a.apk".into()),
+        ("android", "x86_64") => return Ok("3yiddish-app-android-x86_64.apk".into()),
         ("linux", "x86_64" | "aarch64") => "AppImage",
         ("windows", "x86_64" | "aarch64") => "msi",
         ("macos", "x86_64" | "aarch64") => "pkg",
         _ => bail!("No supported app package for this device"),
     };
     Ok(format!("3yiddish-app-{os}-{arch}.{ext}"))
+}
+
+fn candidates(os: &str, arch: &str) -> Result<Vec<String>> {
+    let primary = asset(os, arch)?;
+    if os == "android" {
+        Ok(vec![primary, ANDROID_UNIVERSAL.into()])
+    } else {
+        Ok(vec![primary])
+    }
 }
 
 #[derive(Clone)]
@@ -64,7 +76,7 @@ impl Check {
     }
 }
 
-fn select(releases: &Value, name: &str) -> Result<Check> {
+fn select(releases: &Value, names: &[&str]) -> Result<Check> {
     let mut best = None;
     for entry in releases.as_array().context("Invalid release list")? {
         if entry["draft"] != false || entry["prerelease"] != false {
@@ -77,18 +89,21 @@ fn select(releases: &Value, name: &str) -> Result<Check> {
             continue;
         };
         let Some(number) = version(tag) else { continue };
-        let Some(file) = entry["assets"].as_array().and_then(|files| {
-            files
-                .iter()
-                .find(|f| f["name"] == name && f["state"] == "uploaded")
+        let Some((matched, file)) = entry["assets"].as_array().and_then(|files| {
+            names.iter().find_map(|name| {
+                files
+                    .iter()
+                    .find(|f| f["name"] == *name && f["state"] == "uploaded")
+                    .map(|f| (*name, f))
+            })
         }) else {
             continue;
         };
-        if best.as_ref().is_none_or(|(v, _, _)| number > *v) {
-            best = Some((number, tag, file));
+        if best.as_ref().is_none_or(|(v, _, _, _)| number > *v) {
+            best = Some((number, tag, matched, file));
         }
     }
-    let Some((number, tag, file)) = best else {
+    let Some((number, tag, name, file)) = best else {
         return Ok(Check::Unpublished);
     };
     if number <= version(APP_VERSION).context("Invalid current app version")? {
@@ -121,7 +136,8 @@ fn client() -> Result<Client> {
 }
 
 pub async fn check() -> Result<Check> {
-    let name = asset(std::env::consts::OS, std::env::consts::ARCH)?;
+    let names = candidates(std::env::consts::OS, std::env::consts::ARCH)?;
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let response = client()?
         .get(format!(
             "https://api.github.com/repos/{REPO}/releases?per_page=100"
@@ -139,7 +155,7 @@ pub async fn check() -> Result<Check> {
         .json()
         .await
         .context("Cannot read release metadata")?;
-    select(&list, &name)
+    select(&list, &refs)
 }
 
 impl Package {
@@ -195,27 +211,47 @@ mod tests {
     #[test]
     fn package_selection_and_integrity() {
         let name = asset("android", "aarch64").unwrap();
+        assert_eq!(name, "3yiddish-app-android-arm64-v8a.apk");
+        assert_eq!(
+            asset("android", "x86_64").unwrap(),
+            "3yiddish-app-android-x86_64.apk"
+        );
+        let android = candidates("android", "aarch64").unwrap();
+        let android_refs: Vec<&str> = android.iter().map(String::as_str).collect();
+        assert_eq!(android_refs, [name.as_str(), ANDROID_UNIVERSAL]);
+        let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let mut entry = json!({"tag_name":"v9.10.0","draft":false,"prerelease":false,
-            "assets":[{"name":name,"state":"uploaded","size":3,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]});
+            "assets":[{"name":ANDROID_UNIVERSAL,"state":"uploaded","size":3,"digest":digest},{"name":name,"state":"uploaded","size":3,"digest":digest}]});
         let mut older = entry.clone();
         older["tag_name"] = json!("v9.9.0");
-        let Check::Available(p) = select(&json!([older, entry]), &name).unwrap() else {
-            panic!()
+        let Check::Available(p) = select(&json!([older, entry]), &android_refs).unwrap() else {
+            panic!("expected per-ABI update")
         };
         assert_eq!(p.version, "9.10.0");
+        assert_eq!(p.name, name);
+        let universal_only = json!({"tag_name":"v9.11.0","draft":false,"prerelease":false,
+            "assets":[{"name":ANDROID_UNIVERSAL,"state":"uploaded","size":3,"digest":digest}]});
+        let Check::Available(fallback) =
+            select(&json!([entry, universal_only]), &android_refs).unwrap()
+        else {
+            panic!("expected universal fallback")
+        };
+        assert_eq!(fallback.version, "9.11.0");
+        assert_eq!(fallback.name, ANDROID_UNIVERSAL);
         p.verify(3, Sha256::new().chain_update(b"abc")).unwrap();
         assert!(p.verify(3, Sha256::new().chain_update(b"abd")).is_err());
         assert!(p.verify(2, Sha256::new().chain_update(b"abc")).is_err());
+        let linux = asset("linux", "x86_64").unwrap();
         assert!(matches!(
-            select(&json!([entry]), &asset("linux", "x86_64").unwrap()).unwrap(),
+            select(&json!([entry]), &[linux.as_str()]).unwrap(),
             Check::Unpublished
         ));
-        entry["assets"][0]["digest"] = Value::Null;
-        assert!(select(&json!([entry]), &name).is_err());
+        entry["assets"][1]["digest"] = Value::Null;
+        assert!(select(&json!([entry]), &android_refs).is_err());
         for tag in ["app-v99.0.0", "v1.0.0-beta", "v2/3.0.0", "1.0.0"] {
             entry["tag_name"] = json!(tag);
             assert!(matches!(
-                select(&json!([entry]), &name).unwrap(),
+                select(&json!([entry]), &android_refs).unwrap(),
                 Check::Unpublished
             ));
         }

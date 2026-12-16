@@ -17,13 +17,15 @@ export function packages(releases) {
     if (!version.every(Number.isSafeInteger)) continue
     for (const { name, digest, size, state } of release.assets ?? []) {
       if (state !== 'uploaded' || typeof name !== 'string') continue
+      const android =
+        /^3yiddish-app-android(?:-(arm64-v8a|x86_64))?\.apk$/.exec(name)
       const match =
         /^3yiddish-app-(linux|windows|macos)-(x86_64|aarch64)\.(AppImage|msi|pkg)$/.exec(
           name,
         )
       const [, os, arch, ext] = match ?? []
       if (
-        name !== '3yiddish-app-android.apk' &&
+        !android &&
         (!match ||
           { linux: 'AppImage', windows: 'msi', macos: 'pkg' }[os] !== ext)
       )
@@ -37,8 +39,8 @@ export function packages(releases) {
         name,
         tag,
         version,
-        os: os ?? 'android',
-        arch: arch ?? 'universal',
+        os: android ? 'android' : os,
+        arch: android ? (android[1] ?? 'universal') : arch,
         size,
         digest,
       })

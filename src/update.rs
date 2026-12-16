@@ -14,7 +14,9 @@ pub fn target() -> &'static str {
         ("macos", "x86_64") => "x86_64-apple-darwin",
         ("macos", "aarch64") => "aarch64-apple-darwin",
         ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
         ("android", "aarch64") => "aarch64-linux-android",
+        ("android", "x86_64") => "x86_64-linux-android",
         _ => "unsupported",
     }
 }
@@ -35,7 +37,10 @@ pub fn asset_name(target: &str, vulkan: bool) -> String {
     let gpu = vulkan
         && matches!(
             target,
-            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "x86_64-pc-windows-msvc"
+            "x86_64-unknown-linux-gnu"
+                | "aarch64-unknown-linux-gnu"
+                | "x86_64-pc-windows-msvc"
+                | "aarch64-pc-windows-msvc"
         );
     let variant = if gpu { "-vulkan" } else { "" };
     let exe = if target.contains("windows") {
@@ -185,6 +190,7 @@ mod tests {
         let linux = "x86_64-unknown-linux-gnu";
         let linux_arm = "aarch64-unknown-linux-gnu";
         let windows = "x86_64-pc-windows-msvc";
+        let windows_arm = "aarch64-pc-windows-msvc";
         assert_eq!(asset_name(linux, false), format!("3yiddish-{linux}"));
         assert_eq!(asset_name(linux, true), format!("3yiddish-{linux}-vulkan"));
         assert_eq!(
@@ -203,11 +209,20 @@ mod tests {
             asset_name(windows, true),
             format!("3yiddish-{windows}-vulkan.exe")
         );
+        assert_eq!(
+            asset_name(windows_arm, false),
+            format!("3yiddish-{windows_arm}.exe")
+        );
+        assert_eq!(
+            asset_name(windows_arm, true),
+            format!("3yiddish-{windows_arm}-vulkan.exe")
+        );
         // No separate Vulkan release exists for macOS (Metal is built in) or Android.
         for target in [
             "aarch64-apple-darwin",
             "x86_64-apple-darwin",
             "aarch64-linux-android",
+            "x86_64-linux-android",
         ] {
             assert_eq!(asset_name(target, true), format!("3yiddish-{target}"));
         }
